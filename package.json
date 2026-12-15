@@ -1,0 +1,19 @@
+{
+  "name": "zeus-skydrive-module",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Independent recreation of the documented behavior of OpenAI Skydive (research stage; backend runtime only).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "dev": "node --watch --disable-warning=ExperimentalWarning src/server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.js\"",
+    "brain": "node src/brain/main.js"
+  },
+  "dependencies": {
+    "ws": "8.23.2"
+  }
+}
