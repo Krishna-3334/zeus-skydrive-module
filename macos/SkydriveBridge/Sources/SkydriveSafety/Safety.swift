@@ -16,6 +16,23 @@ public struct KillSwitch: Sendable {
 
 public enum LocalSessionState: String, Sendable { case idle, active, paused, halted }
 
+public enum SafetyMode: String, CaseIterable, Sendable, Identifiable {
+    /// Routine UI interactions (opening/closing ordinary apps, browsing, clicking buttons/links, typing in ordinary
+    /// fields, scrolling, copy/paste, window switching) run automatically without prompts. High-impact actions
+    /// (sending, deleting, paying, security/privacy, installing, destructive commands) still require confirmation.
+    case routineAutonomous
+    /// Strict Accessibility verification: asks confirmation whenever a target element cannot be verified or labels differ.
+    case strict
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .routineAutonomous: "Autonomous for routine tasks (Recommended)"
+        case .strict: "Strict Accessibility verification"
+        }
+    }
+}
+
 public enum RiskLevel: String, Sendable, Comparable {
     case low, medium, high
     var rank: Int { switch self { case .low: 0; case .medium: 1; case .high: 2 } }
@@ -25,6 +42,7 @@ public enum RiskLevel: String, Sendable, Comparable {
 /// An action proposal from the brain, parsed from `action.propose`.
 public struct ActionProposal: Sendable, Equatable {
     public var actionID: String, sessionID: String, type: String
+    public let instructionID: String?
     public var params: JSONValue
     public var brainRisk: RiskLevel
     public var brainRequiresConfirmation: Bool
@@ -36,6 +54,7 @@ public struct ActionProposal: Sendable, Equatable {
         guard e.type == "action.propose", let s = e.session, let id = e.data["action_id"]?.string, let type = e.data["type"]?.string,
               let params = e.data["params"], let risk = e.data["risk"], let lvl = risk["level"]?.string.flatMap(RiskLevel.init(rawValue:)),
               let exp = e.data["expires_at"]?.double else { return nil }
+        instructionID = e.data["instruction_id"]?.string
         actionID = id; sessionID = s; self.type = type; self.params = params; brainRisk = lvl
         brainRequiresConfirmation = risk["requires_confirmation"]?.bool ?? true
         expiresAtMs = Int64(exp)
@@ -77,12 +96,34 @@ public protocol TargetInspector: Sendable {
 /// Swift-side, independent validation of every proposal. The brain's risk and labels are advisory:
 /// they can raise risk, never lower it. Confirmation decisions are enforced here, locally.
 public struct ActionGate: Sendable {
-    public static let allowedTypes: Set<String> = ["click", "double_click", "scroll", "type_text", "key_press", "move_pointer", "wait", "request_screenshot", "explain", "highlight"]
-    public static let observeOnly: Set<String> = ["wait", "request_screenshot", "explain", "highlight"]
-    static let pointerTypes: Set<String> = ["click", "double_click"]
-    static let sensitivePattern = #"\b(send|delete|remove|erase|trash|pay|payment|purchase|buy|checkout|order|transfer|submit|sign ?in|log ?in|password|publish|post|share|confirm)\b"#
+    public static let allowedTypes: Set<String> = [
+        "click", "double_click", "right_click", "drag", "scroll", "type_text", "key_press", "move_pointer",
+        "open_app", "close_app", "open_url", "wait", "request_screenshot", "explain", "highlight", "draw_circle", "draw_arrow", "clear_annotations",
+    ]
+    public static let observeOnly: Set<String> = [
+        "wait", "request_screenshot", "explain", "highlight", "draw_circle", "draw_arrow", "clear_annotations",
+    ]
+    static let pointerTypes: Set<String> = ["click", "double_click", "right_click", "drag"]
+    static let sensitivePattern = #"\b(send|reply|forward|delete|remove|erase|trash|empty ?trash|wipe|purge|destroy|format|pay|payment|purchase|buy|checkout|order|transfer|wire|withdraw|deposit|subscribe|donate|billing|submit|sign ?in|log ?in|sign ?out|password|passkey|2fa|two-factor|mfa|security|privacy|credentials|api ?key|publish|post|tweet|share|export|make ?public|invite|confirm|install|uninstall|revoke|deactivate)\b"#
+    static let sensitiveAppPattern = #"\b(terminal|iterm|iterm2|script editor|system settings|system preferences|keychain access|disk utility|activity monitor|installer)\b"#
+    static let protectedCloseAppPattern = #"\b(finder|zeus skydrive|skydrive|loginwindow|windowserver)\b"#
+    static let secretFieldHintPattern = #"\b(password|passcode|pin|cvv|cvc|otp|one-time|secret|api ?key|card ?number|ssn)\b"#
+    static let destructiveTextPattern = #"(\brm\s+-[a-z]*[rf]|^\s*sudo\s+|\bmkfs\b|\bdd\s+if=|\bcurl\b[^|\n]*\|\s*(?:sh|bash|zsh)|\bchmod\s+-R\s+777|\bkillall\b|\bosascript\s+-e)"#
+    static let terminalBundles: Set<String> = [
+        "com.apple.terminal", "com.googlecode.iterm2", "net.kovidgoyal.kitty", "com.github.wez.wezterm", "org.alacritty",
+        "io.alacritty", "dev.warp.warp-stable", "com.mitchellh.ghostty", "co.zeit.hyper",
+    ]
+    /// Plain editors where Return in a text area only starts a new line.
+    static let editorBundles: Set<String> = ["com.apple.textedit", "com.apple.notes"]
+    static let searchFieldPattern = #"\b(search|url|address bar|find)\b"#
+    static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+    static let maxAutomaticQuery = 200
+    public var mode: SafetyMode
+    public var axTrusted: Bool
+    /// Skydrive never clicks or types in its own windows: that could press its own Allow button or change its settings.
+    public var ownPID: Int32 = ProcessInfo.processInfo.processIdentifier
     private var seen = Set<String>()
-    public init() {}
+    public init(mode: SafetyMode = .routineAutonomous, axTrusted: Bool = true) { self.mode = mode; self.axTrusted = axTrusted }
 
     /// - target: what Swift inspected itself. For click/double_click: the element at the point.
     ///   For type_text/key_press: the focused element. nil = could not be verified.
@@ -95,42 +136,130 @@ public struct ActionGate: Sendable {
         guard nowMs < p.expiresAtMs else { return .reject("proposal expired") }
         guard Self.allowedTypes.contains(p.type) else { return .reject("action type not allowed") }
         if Self.observeOnly.contains(p.type) { return .allow }
-        for k in ["x", "y", "dx", "dy"] { if let v = p.params[k], v.double == nil || !(v.double!.isFinite) { return .reject("invalid \(k)") } }
-        if p.type == "type_text", target?.isSecureField == true { return .reject("typing into a password field is not allowed") }
+        for k in ["x", "y", "dx", "dy", "from_x", "from_y"] { if let v = p.params[k], v.double == nil || !(v.double!.isFinite) { return .reject("invalid \(k)") } }
+        if Self.pointerTypes.contains(p.type) || p.type == "type_text" || p.type == "key_press", let t = target, t.pid == ownPID {
+            return .reject("Skydrive never operates its own windows")
+        }
+        if p.type == "type_text" {
+            if target?.isSecureField == true { return .reject("typing into a password field is not allowed") }
+            if target == nil, let hint = p.params["target_label"]?.string,
+               hint.range(of: Self.secretFieldHintPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                return .reject("typing into a password or secret field is not allowed")
+            }
+        }
         if Self.pointerTypes.contains(p.type) || p.type == "type_text", let t = target, !t.enabled { return .reject("target element is disabled") }
 
-        var reasons = Self.classify(type: p.type, params: p.params, target: target)
+        if p.type == "open_url" {
+            guard let raw = p.params["url"]?.string,
+                  let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  url.host != nil else {
+                return .reject("only http/https URLs are allowed")
+            }
+        }
+        var reasons = Self.classify(type: p.type, params: p.params, target: target, mode: mode, axTrusted: axTrusted)
         if p.brainRequiresConfirmation || p.brainRisk == .high { reasons.append("brain requested confirmation") }
         return reasons.isEmpty ? .allow : .needsConfirmation(reasons)
     }
 
     /// Reasons that require confirmation. Empty = no confirmation needed.
-    public static func classify(type: String, params: JSONValue, target: InspectedElement?) -> [String] {
+    public static func classify(type: String, params: JSONValue, target: InspectedElement?, mode: SafetyMode = .routineAutonomous, axTrusted: Bool = true) -> [String] {
         var reasons: [String] = []
         let hint = params["target_label"]?.string
         func sensitive(_ s: String) -> Bool { s.range(of: sensitivePattern, options: [.regularExpression, .caseInsensitive]) != nil }
+        func destructive(_ s: String) -> Bool { s.range(of: destructiveTextPattern, options: [.regularExpression, .caseInsensitive]) != nil }
 
         if pointerTypes.contains(type) {
-            guard let t = target else { return ["target element could not be verified"] }
-            if sensitive(t.name) { reasons.append("element \"\(t.name)\" (\(t.role)) looks irreversible") }
-            if let h = hint, !h.isEmpty {
-                if sensitive(h) { reasons.append("brain hint \"\(h)\" looks irreversible") }  // an untrusted hint may only RAISE risk
-                let a = h.lowercased(), b = t.name.lowercased()
-                if !b.isEmpty && !a.contains(b) && !b.contains(a) { reasons.append("brain hint does not match the actual element") }
+            if let t = target {
+                if sensitive(t.name) { reasons.append("element \"\(t.name)\" (\(t.role)) looks high-impact") }
+                if let h = hint, !h.isEmpty {
+                    if sensitive(h) { reasons.append("brain hint \"\(h)\" looks high-impact") } // an untrusted hint may only RAISE risk
+                    if mode == .strict {
+                        let a = h.lowercased(), b = t.name.lowercased()
+                        if !b.isEmpty && !a.contains(b) && !b.contains(a) { reasons.append("brain hint does not match the actual element") }
+                    }
+                }
+            } else {
+                if mode == .strict { return ["target element could not be verified"] }
+                if let h = hint, !h.isEmpty, sensitive(h) {
+                    reasons.append("target \"\(h)\" looks high-impact")
+                }
+            }
+            if (target?.name ?? "").isEmpty && (hint ?? "").isEmpty { reasons.append("nothing identifies what this would click") }
+        }
+        if type == "open_app" {
+            let app = params["app"]?.string ?? ""
+            if app.isEmpty || app.contains("/") || app.contains("..") { return ["invalid application name"] }
+            if app.range(of: sensitiveAppPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                reasons.append("opening \"\(app)\" can run system or shell actions")
+            }
+        }
+        if type == "close_app" {
+            let app = params["app"]?.string ?? ""
+            if app.isEmpty || app.contains("/") || app.contains("..") { return ["invalid application name"] }
+            if app.range(of: protectedCloseAppPattern, options: [.regularExpression, .caseInsensitive]) != nil
+                || app.range(of: sensitiveAppPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                reasons.append("closing \"\(app)\" requires confirmation")
+            }
+        }
+        if type == "open_url" {
+            let app = params["app"]?.string ?? ""
+            if app.contains("/") || app.contains("..") { return ["invalid browser name"] }
+            if let u = params["url"]?.string.flatMap(URLComponents.init(string:)) {
+                if u.user != nil || u.password != nil { reasons.append("the address contains sign-in details") }
+                if (u.percentEncodedQuery ?? "").count + (u.percentEncodedFragment ?? "").count > maxAutomaticQuery {
+                    reasons.append("the address carries a lot of data to the website")
+                }
             }
         }
         if type == "type_text" {
-            if target == nil { reasons.append("focused element could not be verified") }
-            if let txt = params["text"]?.string, txt.contains("\n") || txt.contains("\r") { reasons.append("text contains a line break") }
+            if mode == .strict && target == nil { reasons.append("focused element could not be verified") }
+            else if !axTrusted && target == nil { reasons.append("Accessibility permission is needed to check for password fields") }
+            if let t = target, sensitive(t.name) { reasons.append("focused field \"\(t.name)\" looks high-impact") }
+            if let h = hint, !h.isEmpty, sensitive(h) { reasons.append("target \"\(h)\" looks high-impact") }
+            if let txt = params["text"]?.string {
+                if destructive(txt) { reasons.append("text looks like a potentially destructive command") }
+                if txt.contains("\n") || txt.contains("\r") {
+                    if mode == .strict || target.map({ sensitive($0.name) }) == true {
+                        reasons.append("text contains a line break")
+                    }
+                    if let why = commitReason(target) { reasons.append("a line break " + why) }
+                }
+            }
         }
         if type == "key_press", let keys = params["keys"]?.array?.compactMap(\.string) {
-            let k = Set(keys)
-            let deletes: [Set<String>] = [["cmd", "backspace"], ["cmd", "delete"], ["cmd", "option", "backspace"]]
-            if deletes.contains(where: { $0.isSubset(of: k) }) { reasons.append("key combination deletes") }
-            if k.contains("cmd") && (k.contains("return") || k.contains("enter")) { reasons.append("cmd+return usually sends") }
-            if k.contains("return") || k.contains("enter"), let t = target, sensitive(t.name) { reasons.append("Return on \"\(t.name)\"") }
+            let aliases = ["command": "cmd", "option": "alt", "control": "ctrl", "enter": "return"] // same names the executor accepts
+            let k = Set(keys.map { $0.lowercased() }.map { aliases[$0] ?? $0 })
+            let bundle = target?.bundleID?.lowercased()
+            if k.contains("backspace") || k.contains("delete") {
+                if k.contains("cmd") { reasons.append("key combination deletes") }
+                else if !(target.map { textRoles.contains($0.role) } ?? false) { reasons.append("may delete the selected item") }
+            }
+            if k.isSuperset(of: ["cmd", "shift", "d"]), bundle == nil || bundle == "com.apple.mail" { reasons.append("cmd+shift+d sends in Mail") }
+            if k.isSuperset(of: ["cmd", "shift", "q"]) { reasons.append("logs you out") }
+            if k.isSuperset(of: ["cmd", "v"]), let b = bundle, terminalBundles.contains(b) { reasons.append("pasting into a terminal can run commands") }
+            if k.contains("space"), let t = target, !textRoles.contains(t.role), sensitive(t.name) { reasons.append("Space on \"\(t.name)\"") }
+            if k.contains("cmd") && k.contains("return") { reasons.append("cmd+return usually sends") }
+            if k.contains("return") {
+                if let t = target, sensitive(t.name) { reasons.append("Return on \"\(t.name)\"") }
+                else if let h = hint, !h.isEmpty, sensitive(h) { reasons.append("Return on \"\(h)\"") }
+                if let why = commitReason(target) { reasons.append("Return " + why) }
+            }
         }
         return reasons
+    }
+
+    /// Why Return (or a typed line break) needs approval here. nil = it only searches or starts a new line.
+    /// Uses only what Swift read itself; the brain's label can never make Return automatic.
+    static func commitReason(_ target: InspectedElement?) -> String? {
+        guard let t = target else { return "may send or submit, and the focused field could not be verified" }
+        let bundle = t.bundleID?.lowercased() ?? ""
+        if terminalBundles.contains(bundle) { return "runs a command in a terminal" }
+        if t.role == "AXSearchField" || t.subrole == "AXSearchField" { return nil }
+        if textRoles.contains(t.role), t.name.range(of: searchFieldPattern, options: [.regularExpression, .caseInsensitive]) != nil { return nil }
+        if t.role == "AXTextArea", editorBundles.contains(bundle) { return nil }
+        return "may send or submit"
     }
 }
 

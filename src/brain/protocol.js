@@ -8,6 +8,21 @@ export const SUPPORTED_VERSIONS = [1];
 export const PATH = '/v1/brain';
 export const AUTH_LABEL = 'skydrive-brain-auth-v1';
 
+/** Truncate `str` so its UTF-8 byte length is <= `maxBytes`, never splitting a code point or surrogate pair. */
+export function truncateUtf8(str, maxBytes) {
+  const s = String(str ?? '');
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let out = '';
+  let bytes = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (bytes + b > maxBytes) break;
+    out += ch;
+    bytes += b;
+  }
+  return out;
+}
+
 export const LIMITS = {
   maxTextBytes: 64 * 1024,          // any JSON text frame
   maxFrameBytes: 8 * 1024 * 1024,   // any binary screenshot frame (header + image)
@@ -22,9 +37,14 @@ export const CLOSE = {
   AUTH_FAILED: 4401, AUTH_TIMEOUT: 4408, UNSUPPORTED_VERSION: 4406, HEARTBEAT_TIMEOUT: 4410, TOO_MANY_INVALID: 4429,
 };
 
-export const ACTION_TYPES = ['click', 'double_click', 'scroll', 'type_text', 'key_press', 'move_pointer', 'wait', 'request_screenshot', 'explain', 'highlight'];
+export const ACTION_TYPES = [
+  'click', 'double_click', 'right_click', 'drag', 'scroll', 'type_text', 'key_press', 'move_pointer',
+  'open_app', 'close_app', 'open_url', 'wait', 'request_screenshot', 'explain', 'highlight', 'draw_circle', 'draw_arrow', 'clear_annotations',
+];
 // Observation-only actions never post input events.
-export const OBSERVE_ONLY = new Set(['wait', 'request_screenshot', 'explain', 'highlight']);
+export const OBSERVE_ONLY = new Set([
+  'wait', 'request_screenshot', 'explain', 'highlight', 'draw_circle', 'draw_arrow', 'clear_annotations',
+]);
 export const RISK_LEVELS = ['low', 'medium', 'high'];
 export const SESSION_STATES = ['idle', 'active', 'paused', 'stopped', 'expired'];
 
@@ -39,18 +59,35 @@ const arr = (of, max) => ({ t: 'array', of, max });
 const enm = (values) => ({ t: 'enum', values });
 const COORD = num(-100000, 100000);
 const RECT = obj({ x: COORD, y: COORD, w: num(0, 100000), h: num(0, 100000) });
+const AX_ELEMENT = obj({
+  id: int(1, 500),
+  role: str(64),
+  label: str(160),
+  x: COORD,
+  y: COORD,
+  w: num(0, 100000),
+  h: num(0, 100000),
+});
 
 export const ACTION_PARAMS = {
   click: obj({ x: COORD, y: COORD, button: opt(enm(['left', 'right', 'middle'])), target_label: opt(str(200)) }),
   double_click: obj({ x: COORD, y: COORD, target_label: opt(str(200)) }),
+  right_click: obj({ x: COORD, y: COORD, target_label: opt(str(200)) }),
+  drag: obj({ from_x: COORD, from_y: COORD, x: COORD, y: COORD, target_label: opt(str(200)) }),
   scroll: obj({ x: COORD, y: COORD, dx: num(-10000, 10000), dy: num(-10000, 10000) }),
   type_text: obj({ text: str(2000), target_label: opt(str(200)) }),
   key_press: obj({ keys: arr(str(24, { pattern: /^[a-z0-9=+\-[\];',./`\\]+$/ }), 5) }),
   move_pointer: obj({ x: COORD, y: COORD }),
+  open_app: obj({ app: str(120, { pattern: /^[A-Za-z0-9 ._+()-]+$/ }) }),
+  close_app: obj({ app: str(120, { pattern: /^[A-Za-z0-9 ._+()-]+$/ }) }),
+  open_url: obj({ url: str(2000, { pattern: /^https?:\/\/\S+$/i }), app: opt(str(120, { pattern: /^[A-Za-z0-9 ._+()-]+$/ })) }),
   wait: obj({ ms: int(0, 10000) }),
   request_screenshot: obj({}),
-  explain: obj({ text: str(2000) }),
+  explain: obj({ text: str(2000), x: opt(COORD), y: opt(COORD) }),
   highlight: obj({ x: COORD, y: COORD, w: num(0, 100000), h: num(0, 100000), label: opt(str(200)) }),
+  draw_circle: obj({ x: COORD, y: COORD, r: opt(num(4, 2000)), label: opt(str(200)) }),
+  draw_arrow: obj({ from_x: COORD, from_y: COORD, x: COORD, y: COORD, label: opt(str(200)) }),
+  clear_annotations: obj({}),
 };
 
 const RISK = obj({ level: enm(RISK_LEVELS), reasons: arr(str(200), 10), requires_confirmation: { t: 'bool' } });
@@ -73,7 +110,10 @@ export const MESSAGES = {
   'session.resume': { dir: 'c2b', session: true, data: obj({}) },
   'session.stop': { dir: 'c2b', session: true, data: obj({}) },
   'session.status': { dir: 'c2b', session: true, data: obj({}) },
+  'session.config': { dir: 'c2b', session: true, data: obj({ custom_instructions: opt(str(2000)), model_speed: opt(enm(['default', 'fastest'])), step_delay_ms: opt(int(20, 350)), instant_commands: opt({ t: 'bool' }) }) },
   'session.state': { dir: 'b2c', session: true, data: obj({ state: enm(SESSION_STATES), reason: opt(str(200)), expires_at: opt(int(0, 1e14)) }) },
+  // context (read-only accessibility tree + pointer)
+  'context.elements': { dir: 'c2b', session: true, data: obj({ frame_id: id, app_name: opt(str(120)), elements: arr(AX_ELEMENT, 60) }) },
   // instructions
   'instruction.text': { dir: 'c2b', session: true, data: obj({ instruction_id: id, text: str(8000) }) },
   'instruction.voice': { dir: 'c2b', session: true, data: obj({ instruction_id: id, transcript: str(8000), final: { t: 'bool' } }) },
@@ -88,6 +128,7 @@ export const MESSAGES = {
   // AI output
   'ai.status': { dir: 'b2c', session: true, data: obj({ instruction_id: id, phase: enm(['observing', 'planning', 'acting', 'verifying', 'waiting_for_user']) }) },
   'ai.text.delta': { dir: 'b2c', session: true, data: obj({ instruction_id: id, delta: str(4000) }) },
+  'ai.usage': { dir: 'b2c', session: true, data: obj({ instruction_id: id, prompt_tokens: int(0, 1e9), completion_tokens: int(0, 1e9), total_tokens: int(0, 1e9), instant: opt({ t: 'bool' }) }) },
   // actions
   'action.propose': { dir: 'b2c', session: true, data: obj({ action_id: id, instruction_id: id, type: enm(ACTION_TYPES), params: { t: 'any' }, frame_id: opt(id), risk: RISK, created_at: int(0, 1e14), expires_at: int(0, 1e14) }) },
   'action.cancelled': { dir: 'b2c', session: true, data: obj({ action_ids: arr(id, 1000), reason: str(200) }) },
@@ -154,14 +195,38 @@ export function authMac(secretHex, serverNonce, clientNonce) {
 }
 
 // ---- deterministic risk rules (never replaced by a model score; a model may only raise risk) ----
-const HIGH_LABEL = /\b(send|delete|remove|erase|trash|pay|payment|purchase|buy|checkout|order|transfer|submit|sign ?in|log ?in|password|publish|post|share|confirm)\b/i;
+const HIGH_LABEL = /\b(send|reply|forward|delete|remove|erase|trash|empty ?trash|wipe|purge|destroy|format|pay|payment|purchase|buy|checkout|order|transfer|wire|withdraw|deposit|subscribe|donate|billing|submit|sign ?in|log ?in|sign ?out|password|passkey|2fa|two-factor|mfa|security|privacy|credentials|api ?key|publish|post|tweet|share|export|make ?public|invite|confirm|install|uninstall|revoke|deactivate)\b/i;
+const SENSITIVE_APPS = /\b(terminal|iterm|iterm2|script editor|system settings|system preferences|keychain access|disk utility|activity monitor|installer)\b/i;
+const PROTECTED_CLOSE_APPS = /\b(finder|zeus skydrive|skydrive|loginwindow|windowserver)\b/i;
+const DESTRUCTIVE_TEXT = /(\brm\s+-[a-z]*[rf]|^\s*sudo\s+|\bmkfs\b|\bdd\s+if=|\bcurl\b[^|\n]*\|\s*(?:sh|bash|zsh)|\bchmod\s+-R\s+777|\bkillall\b|\bosascript\s+-e)/i;
 const DELETE_COMBOS = [['cmd', 'backspace'], ['cmd', 'delete'], ['cmd', 'shift', 'backspace'], ['cmd', 'shift', 'delete'], ['cmd', 'option', 'backspace']];
 
 export function classifyRisk(type, params = {}) {
   const reasons = [];
   if (OBSERVE_ONLY.has(type)) return { level: 'low', reasons: ['observation only'], requires_confirmation: false };
-  if (params.target_label && HIGH_LABEL.test(params.target_label)) reasons.push(`target "${params.target_label}" looks irreversible`);
-  if (type === 'type_text' && /[\r\n]/.test(params.text || '')) reasons.push('text contains a line break (may send or submit)');
+  if (type === 'open_app') {
+    if (params.app && SENSITIVE_APPS.test(params.app)) {
+      return { level: 'high', reasons: [`opening "${params.app}" can change system or shell settings`], requires_confirmation: true };
+    }
+    return { level: 'medium', reasons: ['opens application'], requires_confirmation: false };
+  }
+  if (type === 'close_app') {
+    if (params.app && (PROTECTED_CLOSE_APPS.test(params.app) || SENSITIVE_APPS.test(params.app))) {
+      return { level: 'high', reasons: [`closing "${params.app}" needs confirmation`], requires_confirmation: true };
+    }
+    return { level: 'medium', reasons: ['closes application'], requires_confirmation: false };
+  }
+  if (type === 'open_url') {
+    if (!/^https?:\/\/\S+$/i.test(params.url || '')) {
+      return { level: 'high', reasons: ['non-HTTP URL needs confirmation'], requires_confirmation: true };
+    }
+    return { level: 'low', reasons: ['opens web URL'], requires_confirmation: false };
+  }
+  if (params.target_label && HIGH_LABEL.test(params.target_label)) reasons.push(`target "${params.target_label}" looks high-impact`);
+  if (type === 'type_text') {
+    if (/[\r\n]/.test(params.text || '')) reasons.push('text contains a line break (may send or submit)');
+    if (DESTRUCTIVE_TEXT.test(params.text || '')) reasons.push('text looks like a potentially destructive command');
+  }
   if (type === 'key_press') {
     const keys = new Set(params.keys || []);
     if (DELETE_COMBOS.some((c) => c.every((k) => keys.has(k)))) reasons.push('key combination deletes');

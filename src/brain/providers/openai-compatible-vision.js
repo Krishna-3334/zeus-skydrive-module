@@ -10,7 +10,7 @@
 import { fetchJson, withRetries, parseJsonObject, makeRedactor, b64, checkBaseUrl } from './http.js';
 
 export function openaiCompatibleVision({
-  id = 'openai', label = 'OpenAI', apiKey, needsKey = true, model, baseUrl, jsonMode = true, fetchImpl = fetch,
+  id = 'openai', label = 'OpenAI', apiKey, needsKey = true, model, baseUrl, jsonMode = true, replySchema, extraBody = {}, fetchImpl = fetch,
   timeoutMs = 45_000, maxRetries = 2, baseDelayMs = 1_000, maxDelayMs = 20_000, random = Math.random, sleepImpl,
 } = {}) {
   if (needsKey && (typeof apiKey !== 'string' || apiKey.length < 8)) throw new Error(`${label} API key missing`);
@@ -22,7 +22,7 @@ export function openaiCompatibleVision({
   return {
     name: id,
     model,
-    async decide({ system, prompt, image, mimeType = 'image/jpeg', signal }) {
+    async decide({ system, prompt, image, mimeType = 'image/jpeg', signal, onUsage }) {
       const body = {
         model, temperature: 0.2,
         messages: [
@@ -32,14 +32,25 @@ export function openaiCompatibleVision({
             { type: 'image_url', image_url: { url: `data:${mimeType};base64,${b64(image)}` } },
           ] },
         ],
-        ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+        ...(replySchema ? { response_format: { type: 'json_schema', json_schema: { name: 'step', schema: replySchema } } }
+          : jsonMode ? { response_format: { type: 'json_object' } } : {}),
+        ...extraBody,
       };
       const json = await withRetries(() => fetchJson({ label, fetchImpl, url: `${base}/chat/completions`, headers, body, signal, timeoutMs, maxDelayMs, redact }), { signal, ...retry });
+      if (onUsage && json.usage) {
+        const pt = Number(json.usage.prompt_tokens || 0);
+        const ct = Number(json.usage.completion_tokens || 0);
+        onUsage({ prompt_tokens: pt, completion_tokens: ct, total_tokens: Number(json.usage.total_tokens || (pt + ct)) });
+      }
       const msg = json.choices?.[0]?.message;
       if (msg?.refusal) { const e = new Error(`${label} refused: ${String(msg.refusal).slice(0, 200)}`); e.kind = 'refused'; throw e; }
       const content = Array.isArray(msg?.content) ? msg.content.map((p) => p?.text || '').join('') : msg?.content;
       if (!content) { const e = new Error(`${label} returned no content (${json.choices?.[0]?.finish_reason || 'unknown'})`); e.kind = 'empty'; throw e; }
       return parseJsonObject(label, content);
+    },
+    /** One-word request so a local server loads the model into memory. */
+    async warm() {
+      await fetchJson({ label, fetchImpl, url: `${base}/chat/completions`, headers, timeoutMs, redact, body: { model, messages: [{ role: 'user', content: 'hi' }], ...extraBody, max_tokens: 1 } });
     },
     async listModels({ signal } = {}) {
       const json = await fetchJson({ label, fetchImpl, url: `${base}/models`, method: 'GET', headers, signal, timeoutMs, redact });

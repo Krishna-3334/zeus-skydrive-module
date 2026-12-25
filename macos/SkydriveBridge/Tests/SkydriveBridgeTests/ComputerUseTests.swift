@@ -11,6 +11,7 @@ import CoreGraphics
 @testable import SkydriveBrainClient
 @testable import SkydriveCapture
 @testable import SkydriveExecutor
+import SkydriveAccessibility
 @testable import SkydriveAppCore
 
 // MARK: - Pure components
@@ -103,6 +104,23 @@ final class FakeAX: AXActing, @unchecked Sendable {
 }
 
 @Suite struct Executor {
+    @Test func scrollConvertsPageDirectionToWheelDirection() {
+        final class WheelRecorder: EventPoster {
+            var deltas: [Int64] = []
+            func post(_ event: CGEvent) {
+                if event.type == .scrollWheel {
+                    deltas.append(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+                }
+            }
+        }
+        let recorder = WheelRecorder()
+        let executor = ComputerExecutor(poster: recorder, ax: nil)
+        for dy: Int32 in [360, -120] {
+            #expect(executor.execute(.scroll(CGPoint(x: 100, y: 100), dx: 0, dy: dy)).ok)
+        }
+        #expect(recorder.deltas == [-360, 120])
+    }
+
     @Test func clickFallsBackToTaggedEvents() {
         let rec = RecordingPoster(), ax = FakeAX()
         let r = ComputerExecutor(poster: rec, ax: ax).execute(.click(CGPoint(x: 10, y: 20)))
@@ -138,8 +156,22 @@ final class FakeAX: AXActing, @unchecked Sendable {
         #expect(ex.execute(.keyPress(["cmd", "shift", "t"])).ok)
         #expect(rec.events.count == 2)
         #expect(rec.events[0].flags.contains(.maskCommand) && rec.events[0].flags.contains(.maskShift))
+        #expect(ex.execute(.keyPress(["cmd", "="])).ok, "zoom in punctuation key")
+        #expect(ex.execute(.keyPress(["cmd", "-"])).ok, "zoom out punctuation key")
+        #expect(ex.execute(.keyPress(["cmd", "["])).ok, "go back punctuation key")
+        #expect(ex.execute(.keyPress(["cmd", "]"])).ok, "go forward punctuation key")
+        #expect(ex.execute(.keyPress(["f5"])).ok, "function key f5")
         #expect(!ex.execute(.keyPress(["cmd", "notakey"])).ok, "unknown keys fail instead of guessing")
         #expect(!ex.execute(.click(CGPoint(x: Double.nan, y: 0))).ok)
+    }
+
+    @Test func typingDoesNotSplitEmojiSurrogatePairsAcrossChunks() {
+        // 15 ASCII units + 2-unit emoji ("😀") = 17 UTF-16 units; chunk boundary at 16 must step back to 15
+        let rec = RecordingPoster()
+        let text = String(repeating: "a", count: 15) + "😀"
+        let r = ComputerExecutor(poster: rec, ax: nil).execute(.typeText(text))
+        #expect(r.ok)
+        #expect(rec.events.count == 4, "chunk 1 (15 ASCII) + chunk 2 (2-unit emoji), each with down+up")
     }
 
     @MainActor @Test func proposalTranslation() {
@@ -184,22 +216,30 @@ final class FakeFrameSource: FrameSource, @unchecked Sendable {
 }
 
 @MainActor
-private final class ComputerHarness {
+final class ComputerHarness {
     let dir: URL
     var settings: BrainLaunchSettings
     let frames = FakeFrameSource()
     let poster = RecordingPoster()
     let ax = FakeAX()
+    let opener = FakeAppOpener()
+    let customOpener: AppOpening?
+    let collector: (@Sendable () -> (appName: String, elements: [AXCollectedElement]))?
+    let planner: PlannerMode
+    let resolver: (@Sendable (ActionProposal) -> InspectedElement?)?
     var cues: [OverlayCue] = []
     lazy var model: AppModel = {
-        let m = AppModel(secretStore: InMemorySecretStore(), makeLauncher: { [settings] in try settings.supervisor(planner: .scripted) },
-                         frameSource: frames, executor: ComputerExecutor(poster: poster, ax: ax))
+        let m = AppModel(secretStore: InMemorySecretStore(), makeLauncher: { [settings, planner] in try settings.supervisor(planner: planner) },
+                         targetResolver: resolver, frameSource: frames, executor: ComputerExecutor(poster: poster, ax: ax, opener: customOpener ?? opener), elementsCollector: collector)
         m.onCue = { [weak self] in self?.cues.append($0) }
         return m
     }()
 
-    init() throws {
+    init(planner: PlannerMode = .scripted, resolver: (@Sendable (ActionProposal) -> InspectedElement?)? = nil, customOpener: AppOpening? = nil,
+         collector: (@Sendable () -> (appName: String, elements: [AXCollectedElement]))? = nil) throws {
+        self.collector = collector
         guard let node = findNode() else { throw LaunchConfigError.nodeNotFound }
+        self.planner = planner; self.resolver = resolver; self.customOpener = customOpener
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("skydrive-cu-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         settings = BrainLaunchSettings(repoRoot: repoRoot, node: node)
@@ -387,6 +427,39 @@ final class FakeSpeech: SpeechEngine, @unchecked Sendable {
     }
     final class Box { var items: [String] = [] }
 
+    @Test func handsFreeWaitsForSuccessAndNeverRestartsAfterCancellation() async {
+        let (v, e, sent) = make()
+        v.allowsFollowUp = { true }
+        v.toggle(); await settle()
+        e.final?("open notes"); await settle()
+        #expect(v.awaitingFollowUp && v.state == .idle && e.starts == 1)
+        v.replyEnded(success: true); await settle()
+        #expect(v.state.isListening && e.starts == 2)
+        e.final?("scroll down"); await settle()
+        v.cancel()
+        v.replyEnded(success: true); await settle()
+        #expect(v.state == .idle && e.starts == 2)
+        #expect(sent.items == ["open notes", "scroll down"])
+    }
+
+    @Test func followUpsRequireOptInAndStopOnFailureOrLostVisibility() async {
+        let (v, e, _) = make()
+        v.toggle(); await settle()
+        e.final?("hello"); await settle()
+        v.replyEnded(success: true); await settle()
+        #expect(e.starts == 1)
+        v.allowsFollowUp = { true }
+        v.toggle(); await settle()
+        e.final?("hello"); await settle()
+        v.replyEnded(success: false); await settle()
+        #expect(!v.awaitingFollowUp && e.starts == 2)
+        v.toggle(); await settle()
+        e.final?("hello"); await settle()
+        v.allowsFollowUp = { false }
+        v.replyEnded(success: true); await settle()
+        #expect(e.starts == 3 && !v.state.isBusy)
+    }
+
     @Test func pushToTalkSendsTheFinalTranscript() async {
         let (v, e, sent) = make()
         v.toggle(); await settle()
@@ -396,6 +469,21 @@ final class FakeSpeech: SpeechEngine, @unchecked Sendable {
         v.toggle(); #expect(v.state == .finishing(partial: "open the")); #expect(e.finishes == 1)
         e.final?("  open the calendar "); await settle()
         #expect(v.state == .idle); #expect(sent.items == ["open the calendar"])
+    }
+
+    @Test func sendsByItselfAfterAPause() async {
+        let (v, e, sent) = make(); v.sendAfterSilence = 1.5
+        v.toggle(); await settle()
+        try? await Task.sleep(nanoseconds: 1_700_000_000)
+        #expect(e.finishes == 0, "silence before any speech doesn't send")
+        e.partial?("open"); await settle()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        e.partial?("open notes"); await settle()
+        #expect(e.finishes == 0, "still talking")
+        for _ in 0..<100 where e.finishes == 0 { try? await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(e.finishes == 1)
+        e.final?("open notes"); await settle()
+        #expect(sent.items == ["open notes"])
     }
 
     @Test func permissionDeniedExplainsAndNeverListens() async {
@@ -501,4 +589,125 @@ final class FakeSpeech: SpeechEngine, @unchecked Sendable {
         await h.until("brain paused") { h.model.facts.brainSessionState == "paused" }
         #expect(h.model.phase == .paused); #expect(h.model.safety.state == .paused)
     }
+}
+
+final class FakeAppOpener: AppOpening, @unchecked Sendable {
+    var opened: [String] = []
+    var closed: [String] = []
+    var openedURLs: [(URL, String?)] = []
+    func openApp(named name: String) -> ExecResult {
+        opened.append(name)
+        return ExecResult(ok: true, via: "fake-open")
+    }
+    func closeApp(named name: String) -> ExecResult {
+        closed.append(name)
+        return ExecResult(ok: true, via: "fake-close")
+    }
+    func openURL(_ url: URL, inApp appName: String?) -> ExecResult {
+        openedURLs.append((url, appName))
+        return ExecResult(ok: true, via: "fake-open-url")
+    }
+}
+
+@Suite struct SkydiveParity {
+    @Test func executorRightClickDragAndOpenApp() {
+        let rec = RecordingPoster()
+        let opener = FakeAppOpener()
+        let ex = ComputerExecutor(poster: rec, ax: FakeAX(), opener: opener)
+
+        let rc = ex.execute(.rightClick(CGPoint(x: 40, y: 50)))
+        #expect(rc == ExecResult(ok: true, via: "events"))
+        #expect(rec.events.suffix(2).map(\.type) == [.rightMouseDown, .rightMouseUp])
+        #expect(rec.events.allSatisfy { $0.tag == skydriveEventTag })
+
+        let drag = ex.execute(.drag(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 110, y: 110)))
+        #expect(drag == ExecResult(ok: true, via: "events"))
+        #expect(rec.events.contains { $0.type == .leftMouseDragged })
+
+        let open = ex.execute(.openApp("Safari"))
+        #expect(open == ExecResult(ok: true, via: "fake-open"))
+        #expect(opener.opened == ["Safari"])
+
+        let close = ex.execute(.closeApp("Safari"))
+        #expect(close == ExecResult(ok: true, via: "fake-close"))
+        #expect(opener.closed == ["Safari"])
+
+        let yt = URL(string: "https://www.youtube.com")!
+        let openURL = ex.execute(.openURL(yt, app: "Google Chrome"))
+        #expect(openURL == ExecResult(ok: true, via: "fake-open-url"))
+        #expect(opener.openedURLs.first?.0 == yt && opener.openedURLs.first?.1 == "Google Chrome")
+    }
+
+    @Test func defaultsEnableRoutineAutonomy() {
+        let suite = UserDefaults(suiteName: "skydrive-test-\(UUID().uuidString)")!
+        Prefs.registerDefaults(suite)
+        #expect(suite.bool(forKey: Prefs.executionEnabled) == true)
+        #expect(suite.string(forKey: Prefs.safetyMode) == SafetyMode.routineAutonomous.rawValue)
+    }
+
+    @Test func gateRulesForOpenAppAndDrawings() {
+        var gate = ActionGate()
+        let now = Envelope.nowMs()
+        func make(_ id: String, _ type: String, _ params: [String: JSONValue]) -> ActionProposal {
+            ActionProposal(Envelope(type: "action.propose", session: "sess1234", data: [
+                "action_id": .string(id), "type": .string(type), "params": .object(params),
+                "risk": .object(["level": .string("low"), "requires_confirmation": .bool(false)]),
+                "expires_at": .number(Double(now + 10_000)),
+            ]))!
+        }
+
+        let safeOpen = gate.evaluate(make("act11111", "open_app", ["app": .string("Safari")]), currentSession: "sess1234", state: .active, nowMs: now)
+        #expect(safeOpen == .allow)
+
+        let riskyOpen = gate.evaluate(make("act22222", "open_app", ["app": .string("Terminal")]), currentSession: "sess1234", state: .active, nowMs: now)
+        if case .needsConfirmation = riskyOpen {} else { Issue.record("Terminal should require confirmation") }
+
+        let badOpen = gate.evaluate(make("act33333", "open_app", ["app": .string("../sh")]), currentSession: "sess1234", state: .active, nowMs: now)
+        if case .needsConfirmation = badOpen {} else { Issue.record("path-like app name should not silently allow") }
+
+        #expect(gate.evaluate(make("act44444", "draw_circle", ["x": .number(50), "y": .number(50)]), currentSession: "sess1234", state: .active, nowMs: now) == .allow)
+        #expect(gate.evaluate(make("act77777", "open_url", ["url": .string("https://www.youtube.com"), "app": .string("Google Chrome")]), currentSession: "sess1234", state: .active, nowMs: now) == .allow)
+        if case .reject = gate.evaluate(make("act88888", "open_url", ["url": .string("file:///etc/passwd")]), currentSession: "sess1234", state: .active, nowMs: now) {} else { Issue.record("file:// URL must be rejected") }
+        #expect(gate.evaluate(make("act55555", "draw_arrow", ["from_x": .number(10), "from_y": .number(10), "x": .number(50), "y": .number(50)]), currentSession: "sess1234", state: .active, nowMs: now) == .allow)
+        #expect(gate.evaluate(make("act66666", "clear_annotations", [:]), currentSession: "sess1234", state: .active, nowMs: now) == .allow)
+    }
+
+    @MainActor @Test func newProposalTranslations() {
+        func p(_ type: String, _ params: [String: JSONValue]) -> ActionProposal {
+            ActionProposal(Envelope(type: "action.propose", session: "s1234567", data: [
+                "action_id": .string("a1234567"), "type": .string(type), "params": .object(params),
+                "risk": .object(["level": .string("low")]), "expires_at": .number(Double(Envelope.nowMs() + 10_000)),
+            ]))!
+        }
+        let from = CGPoint(x: 10, y: 20), to = CGPoint(x: 80, y: 90)
+        #expect(AppModel.execAction(for: p("right_click", [:]), at: to) == .rightClick(to))
+        #expect(AppModel.execAction(for: p("drag", [:]), at: to, from: from) == .drag(from: from, to: to))
+        #expect(AppModel.execAction(for: p("open_app", ["app": .string("Notes")]), at: nil) == .openApp("Notes"))
+        #expect(AppModel.execAction(for: p("close_app", ["app": .string("Notes")]), at: nil) == .closeApp("Notes"))
+        #expect(AppModel.execAction(for: p("open_url", ["url": .string("https://www.youtube.com"), "app": .string("Google Chrome")]), at: nil) == .openURL(URL(string: "https://www.youtube.com")!, app: "Google Chrome"))
+    }
+}
+
+@Test func chromeAddressKeys() {
+    for c in "https://Example.org/a?x=1&y=2#test%" {
+        #expect(ComputerExecutor.addressKey(c) != nil)
+    }
+    #expect(ComputerExecutor.addressKey(":")?.1.contains(.maskShift) == true)
+    #expect(ComputerExecutor.addressKey("é") == nil)
+}
+
+@Test func pointerTakeoverDistinguishesJitterFromIntentionalMovement() {
+    var drift = PointerDrift()
+    for t in 0...20 {
+        let jitterIgnored = !drift.moved(dx: 3, dy: 1, at: Double(t))
+        #expect(jitterIgnored)
+    }
+    let firstIgnored = !drift.moved(dx: 4, dy: 0, at: 21)
+    #expect(firstIgnored)
+    let secondIgnored = !drift.moved(dx: 4, dy: 0, at: 21.05)
+    #expect(secondIgnored)
+    let burstDetected = drift.moved(dx: 4, dy: 0, at: 21.1)
+    #expect(burstDetected)
+    let swipeDetected = drift.moved(dx: 0, dy: 20, at: 23)
+    #expect(swipeDetected)
 }

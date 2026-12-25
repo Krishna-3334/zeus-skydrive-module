@@ -99,9 +99,52 @@ test('bearer auth guards the API when a token is configured', async () => {
   await new Promise((r) => secured.server.listen(0, r));
   const b = `http://localhost:${secured.server.address().port}`;
   assert.equal((await fetch(b + '/api/agents')).status, 401);
+  assert.equal((await fetch(b + '/api/agents?token=s3cret')).status, 401, 'query string tokens must not be accepted');
   assert.equal((await fetch(b + '/api/agents', { headers: { authorization: 'Bearer s3cret' } })).status, 200);
   assert.equal((await fetch(b + '/api/health')).status, 200);
   secured.close(); rmSync(d, { recursive: true, force: true });
+});
+
+test('memory forget escapes LIKE wildcards and rejects empty query', async () => {
+  const { a } = await agentAndConv();
+  await j('PUT', `/api/agents/${a.id}/memories`, { key: 'style', content: 'short replies' });
+  await j('PUT', `/api/agents/${a.id}/memories`, { key: 'discount', content: '50% off promo' });
+  await j('PUT', `/api/agents/${a.id}/memories`, { key: 'flag', content: 'use_tabs' });
+
+  // Direct tool execution: empty must reject, % and _ match ONLY literal % and _ (never unrelated rows)
+  assert.deepEqual((await app.agents._execToolForTest(a, null, 'forget', { query: '' })).removed, []);
+  assert.deepEqual((await app.agents._execToolForTest(a, null, 'forget', { query: '%' })).removed, ['discount']);
+  assert.deepEqual((await app.agents._execToolForTest(a, null, 'forget', { query: '_' })).removed, ['flag']);
+  assert.deepEqual((await j('GET', `/api/agents/${a.id}/memories`)).body.map((m) => m.key), ['style']);
+
+  // Search also escapes %
+  const searchPct = (await j('GET', '/api/search?q=%25')).body;
+  assert.equal(searchPct.agents.length, 0, 'search with % must not match every agent');
+});
+
+test('feed rejects non-numeric limit and PATCH rejects null name', async () => {
+  const { a } = await agentAndConv();
+  assert.equal((await j('GET', '/api/feed?limit=abc')).status, 400);
+  assert.equal((await j('PATCH', `/api/agents/${a.id}`, { name: null })).status, 400);
+  assert.equal((await j('GET', `/api/agents/${a.id}`)).body.name, a.name);
+});
+
+test('agent run clears running flag even if emit throws on user message', async () => {
+  const { a, c } = await agentAndConv();
+  await assert.rejects(
+    () => app.agents.run({ agentId: a.id, conversationId: c.id, text: 'hi', emit: () => { throw new Error('stream closed'); } }),
+    /stream closed/,
+  );
+  assert.equal(app.agents.isRunning(c.id), false);
+});
+
+test('serveStatic does not serve sibling directories matching public prefix', async () => {
+  const siblingDir = join(dir, '..', 'public-secret');
+  const r = await fetch(base + '/../public-secret/secret.txt');
+  assert.equal(r.status, 404);
+  const badPct = await fetch(base + '/%E0%A4%A');
+  assert.equal(badPct.status, 400);
+  void siblingDir;
 });
 
 test('schedule computation', () => {

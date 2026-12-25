@@ -83,9 +83,9 @@ test('malformed model output is rejected, never guessed', () => {
 });
 
 test('registry: every provider has an adapter; config problems are explained, not sent', () => {
-  assert.equal(PROVIDERS.length, 10);
-  assert.deepEqual(catalog().map((p) => p.id), ['gemini', 'anthropic', 'openai', 'openrouter', 'groq', 'xai', 'deepseek', 'mistral', 'ollama', 'custom']);
-  assert.deepEqual(PROVIDERS.filter((p) => p.status === 'implemented').map((p) => p.id), ['gemini', 'anthropic', 'openai']);
+  assert.equal(PROVIDERS.length, 11);
+  assert.deepEqual(catalog().map((p) => p.id), ['codex', 'gemini', 'anthropic', 'openai', 'openrouter', 'groq', 'xai', 'deepseek', 'mistral', 'ollama', 'custom']);
+  assert.deepEqual(PROVIDERS.filter((p) => p.status === 'implemented').map((p) => p.id), ['codex', 'gemini', 'anthropic', 'openai']);
   assert.throws(() => createProvider({ provider: 'nope' }), /Unknown AI provider/);
   assert.throws(() => createProvider({ provider: 'openai', model: 'gpt-6.2-astra' }), /no API key/);
   assert.throws(() => createProvider({ provider: 'deepseek', model: 'deepseek-chat', api_key: 'k-12345678' }), /can't read images/);
@@ -99,7 +99,7 @@ test('registry: every provider has an adapter; config problems are explained, no
 });
 
 test('capability metadata is explicit, and native computer use is flagged but not claimed as used', () => {
-  assert.deepEqual(capabilities('gemini', 'gemini-3.8-flash'), { text: true, vision: true, structuredOutput: true, toolCalling: true, streaming: true, nativeComputerUse: false, mode: 'vision-adapter' });
+  assert.deepEqual(capabilities('gemini', 'gemini-3.8-flash'), { text: true, vision: true, structuredOutput: true, toolCalling: true, streaming: true, livePerception: false, nativeComputerUse: false, mode: 'vision-adapter' });
   assert.equal(capabilities('anthropic', 'claude-sonnet-5-5').nativeComputerUse, true);
   assert.equal(capabilities('anthropic', 'claude-sonnet-5-5').mode, 'vision-adapter');
   assert.equal(capabilities('deepseek', 'deepseek-chat').vision, false);
@@ -145,10 +145,43 @@ test('provider tool: connection test lists models, reports capabilities, and nev
   assert.equal(nokey.ok, false); assert.match(nokey.error, /no API key/);
   const models = await handle({ action: 'models', provider: 'ollama' }, { fetchImpl: async () => ok({ data: [{ id: 'llava' }] }) });
   assert.deepEqual(models.models, ['llava']);
-  assert.equal((await handle({ action: 'catalog' })).providers.length, 10);
+  assert.equal((await handle({ action: 'catalog' })).providers.length, 11);
 });
 
 test('redaction also removes partly masked keys echoed by vendors', () => {
   const r = makeRedactor('sk-proj-ABCDEFGH-123456');
   assert.equal(r('key sk-proj-ABCDEFGH-123456 and sk-pr********3456 end'), 'key [redacted] and [redacted] end');
+});
+
+test('ChatGPT requires subscription login, cleans up frames and reports usage', async () => {
+  const { existsSync, readFileSync } = await import('node:fs');
+  let file, usage;
+  const execute = async (args, options) => {
+    if (args[0] === 'login') return 'Logged in using ChatGPT';
+    file = args.at(-2);
+    assert.deepEqual(readFileSync(file), IMG);
+    assert.ok(args.includes('read-only') && args.includes('--ignore-user-config'));
+    assert.ok(options.input.includes(step.prompt));
+    return [
+      { type: 'item.completed', item: { type: 'agent_message', text: '{"done":true}' } },
+      { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 3 } },
+    ].map(e => JSON.stringify(e)).join('\n');
+  };
+  const cfg = { provider: 'codex' };
+  assert.equal((await handle({ ...cfg, action: 'test' }, { execute })).ok, true);
+  assert.deepEqual(await createProvider(cfg, { execute }).decide({ ...step, onUsage: u => usage = u }), { done: true });
+  assert.equal(usage.total_tokens, 13);
+  assert.equal(existsSync(file), false);
+  await assert.rejects(createProvider(cfg, { execute: async () => 'Logged in using API key' }).decide(step), /Sign in/);
+});
+
+test('Claude fallback is explicit and excludes auth errors and cancellation', async () => {
+  let calls = 0;
+  const execute = async () => { calls++; throw new Error('fallback reached'); };
+  for (const [fallback, status, aborted] of [[undefined, 503, false], ['codex', 401, false], ['codex', 503, true], ['codex', 429, false]]) {
+    const provider = createProvider({ provider: 'anthropic', api_key: 'sk-ant-FAKE-0123456789', fallback },
+      { execute, fetchImpl: async () => err(status), maxRetries: 0 });
+    await assert.rejects(provider.decide({ ...step, signal: aborted ? AbortSignal.abort() : undefined }));
+    assert.equal(calls, status === 429 ? 1 : 0);
+  }
 });

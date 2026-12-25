@@ -63,6 +63,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "skydrive.capture")
     private var gate = FrameGate()
+    private var area = ChangedArea()
     private var sampler: FrameSampler
     private var seq = 0
     private let ci = CIContext(options: [.cacheIntermediates: false])
@@ -120,7 +121,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @
         guard type == .screen, sb.isValid, let pb = sb.imageBuffer, !isStopped else { return }
         let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
         let now = ProcessInfo.processInfo.systemUptime
-        var changed: [Int]? = nil
         if let raw = info?[.status] as? Int, let status = SCFrameStatus(rawValue: raw), status != .complete {
             guard status == .idle else { return } // blank/suspended: nothing to send
         } else {
@@ -129,13 +129,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @
             let grid = CVPixelBufferGetBaseAddress(pb).map { FrameGate.grid(bytes: $0, width: w, height: h, bytesPerRow: CVPixelBufferGetBytesPerRow(pb)) }
             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
             guard let grid else { return }
-            changed = gate.feed(grid, width: w, height: h)
+            area.add(gate.feed(grid, width: w, height: h))
         }
-        guard sampler.shouldSend(now: now, changed: changed != nil) else { return }
+        guard sampler.shouldSend(now: now, changed: area.rect != nil) else { return }
         guard let jpeg = Self.jpeg(CIImage(cvPixelBuffer: pb), quality: options.jpegQuality, context: ci) else { sampler.sent(); return }
         seq += 1
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, capturedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-                              width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), display: display, changedRect: changed ?? []))
+                              width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), display: display, changedRect: area.take()))
     }
 
     public static func jpeg(_ img: CIImage, quality: Double, context: CIContext) -> Data? {

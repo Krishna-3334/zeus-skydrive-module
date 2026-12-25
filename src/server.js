@@ -1,8 +1,8 @@
 import { createServer } from 'node:http';
 import { readFileSync, existsSync, statSync } from 'node:fs';
-import { join, extname, resolve, basename, dirname } from 'node:path';
+import { join, extname, resolve, basename, dirname, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { openDb, now, uid } from './db.js';
 import { Workspace, httpError } from './workspace.js';
 import { createProvider } from './ai/index.js';
@@ -60,7 +60,16 @@ export function createApp({ env = process.env, dataDir = env.DATA_DIR || join(RO
   route('GET', '/api/agents/:id', ({ p }) => getAgent(p.id));
   route('PATCH', '/api/agents/:id', ({ p, body }) => {
     const a = getAgent(p.id);
-    for (const f of ['name', 'purpose', 'persona', 'model', 'compute']) if (f in body) db.prepare(`UPDATE agents SET ${f}=? WHERE id=?`).run(body[f] === '' && f === 'model' ? null : String(body[f]), a.id);
+    for (const f of ['name', 'purpose', 'persona', 'model', 'compute']) {
+      if (!(f in body)) continue;
+      if (f === 'model' && (body[f] === null || body[f] === '')) {
+        db.prepare('UPDATE agents SET model=NULL WHERE id=?').run(a.id);
+      } else if (typeof body[f] !== 'string' || !body[f].trim()) {
+        throw httpError(400, `${f} must be a non-empty string`);
+      } else {
+        db.prepare(`UPDATE agents SET ${f}=? WHERE id=?`).run(body[f], a.id);
+      }
+    }
     if ('dreaming' in body) db.prepare('UPDATE agents SET dreaming=? WHERE id=?').run(body.dreaming ? 1 : 0, a.id);
     if ('archived' in body) db.prepare('UPDATE agents SET archived=? WHERE id=?').run(body.archived ? 1 : 0, a.id);
     if ('handle' in body) {
@@ -152,7 +161,13 @@ export function createApp({ env = process.env, dataDir = env.DATA_DIR || join(RO
 
   // ---- feed, sharing, search ----
   route('GET', '/api/feed', ({ query }) => {
-    const agent = query.get('agent'); const limit = Math.min(Number(query.get('limit') || 100), 500);
+    const agent = query.get('agent');
+    const rawLimit = query.get('limit');
+    let limit = 100;
+    if (rawLimit !== null && rawLimit !== '') {
+      if (!/^\d+$/.test(rawLimit)) throw httpError(400, 'limit must be a positive integer');
+      limit = Math.max(1, Math.min(Number(rawLimit), 500));
+    }
     const sql = `SELECT f.*, a.name AS agent_name, a.handle AS agent_handle FROM feed_posts f JOIN agents a ON a.id=f.agent_id ${agent ? 'WHERE f.agent_id=?' : ''} ORDER BY f.created_at DESC, f.rowid DESC LIMIT ?`;
     return agent ? db.prepare(sql).all(agent, limit) : db.prepare(sql).all(limit);
   });
@@ -167,12 +182,13 @@ export function createApp({ env = process.env, dataDir = env.DATA_DIR || join(RO
     if (!post) throw httpError(404, 'This link is not shared'); return post;
   }, { public: true });
   route('GET', '/api/search', ({ query }) => {
-    const q = `%${(query.get('q') || '').toLowerCase()}%`;
+    const escaped = String(query.get('q') || '').toLowerCase().replace(/[\\%_]/g, '\\$&');
+    const q = `%${escaped}%`;
     return {
-      agents: db.prepare('SELECT id, name, handle, purpose FROM agents WHERE lower(name) LIKE ? OR lower(handle) LIKE ? OR lower(purpose) LIKE ? LIMIT 20').all(q, q, q),
-      conversations: db.prepare(`SELECT DISTINCT c.id, c.title, c.agent_id FROM conversations c LEFT JOIN messages m ON m.conversation_id=c.id WHERE lower(c.title) LIKE ? OR lower(m.content) LIKE ? LIMIT 20`).all(q, q),
-      posts: db.prepare('SELECT id, title, agent_id, conversation_id FROM feed_posts WHERE lower(title) LIKE ? OR lower(body) LIKE ? ORDER BY created_at DESC LIMIT 20').all(q, q),
-      routines: db.prepare("SELECT id, title, agent_id FROM routines WHERE status!='cancelled' AND (lower(title) LIKE ? OR lower(instruction) LIKE ?) LIMIT 20").all(q, q),
+      agents: db.prepare("SELECT id, name, handle, purpose FROM agents WHERE lower(name) LIKE ? ESCAPE '\\' OR lower(handle) LIKE ? ESCAPE '\\' OR lower(purpose) LIKE ? ESCAPE '\\' LIMIT 20").all(q, q, q),
+      conversations: db.prepare("SELECT DISTINCT c.id, c.title, c.agent_id FROM conversations c LEFT JOIN messages m ON m.conversation_id=c.id WHERE lower(c.title) LIKE ? ESCAPE '\\' OR lower(m.content) LIKE ? ESCAPE '\\' LIMIT 20").all(q, q),
+      posts: db.prepare("SELECT id, title, agent_id, conversation_id FROM feed_posts WHERE lower(title) LIKE ? ESCAPE '\\' OR lower(body) LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 20").all(q, q),
+      routines: db.prepare("SELECT id, title, agent_id FROM routines WHERE status!='cancelled' AND (lower(title) LIKE ? ESCAPE '\\' OR lower(instruction) LIKE ? ESCAPE '\\') LIMIT 20").all(q, q),
     };
   });
 
@@ -190,8 +206,11 @@ export function createApp({ env = process.env, dataDir = env.DATA_DIR || join(RO
       const r = routes.find((x) => x.method === req.method && x.re.test(url.pathname));
       if (!r) throw httpError(404, `No route ${req.method} ${url.pathname}`);
       if (token && !r.public) {
-        const given = (req.headers.authorization || '').replace(/^Bearer /, '') || url.searchParams.get('token');
-        if (given !== token) throw httpError(401, 'Unauthorized');
+        const auth = req.headers.authorization || '';
+        const given = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+        const h1 = createHash('sha256').update(given).digest();
+        const h2 = createHash('sha256').update(token).digest();
+        if (!given || !timingSafeEqual(h1, h2)) throw httpError(401, 'Unauthorized');
       }
       const rawBuf = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readBody(req, r.rawBody ? MAX_UPLOAD : 1024 * 1024) : Buffer.alloc(0);
       let body = {};
@@ -213,9 +232,14 @@ export function createApp({ env = process.env, dataDir = env.DATA_DIR || join(RO
   });
 
   function serveStatic(pathname, res) {
-    const pub = join(ROOT, 'public');
-    let file = resolve(pub, '.' + decodeURIComponent(pathname));
-    if (!file.startsWith(pub) || !existsSync(file) || statSync(file).isDirectory()) file = join(pub, 'index.html'); // SPA fallback
+    const pub = resolve(ROOT, 'public');
+    let decoded;
+    try { decoded = decodeURIComponent(pathname); } catch { throw httpError(400, 'Invalid path'); }
+    let file = resolve(pub, '.' + decoded);
+    const rel = relative(pub, file);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel) || !existsSync(file) || statSync(file).isDirectory()) {
+      file = join(pub, 'index.html'); // SPA fallback
+    }
     if (!existsSync(file)) throw httpError(404, 'Frontend not built: public/index.html is missing');
     res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream' }); res.end(readFileSync(file));
   }

@@ -4,25 +4,39 @@
 import AppKit
 import AVFoundation
 import SkydriveExecutor
+import SkydriveAppCore
 
 @MainActor
 final class TakeoverMonitor {
     private var monitor: Any?
-    private var lastFire: TimeInterval = 0
+    // Adapted from Opensky input-guard.js. Count displacement across small events.
+    private var drift = PointerDrift()
 
     /// Mouse clicks, scrolling and real pointer movement need no permission; key presses from other apps are
     /// only delivered once Accessibility is granted.
-    func start(onUserInput: @escaping @MainActor () -> Void) {
+    func start(onUserInput: @escaping @MainActor (String) -> Void) {
         guard monitor == nil else { return }
         monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel, .keyDown, .mouseMoved, .leftMouseDragged]) { [weak self] e in
-            if e.cgEvent?.getIntegerValueField(.eventSourceUserData) == skydriveEventTag { return } // our own input
-            if e.type == .mouseMoved || e.type == .leftMouseDragged, hypot(e.deltaX, e.deltaY) < 4 { return } // jitter
             MainActor.assumeIsolated {
                 guard let self else { return }
-                let now = ProcessInfo.processInfo.systemUptime
-                guard now - self.lastFire > 0.5 else { return }
-                self.lastFire = now
-                onUserInput()
+                if e.cgEvent?.getIntegerValueField(.eventSourceUserData) == skydriveEventTag {
+                    self.drift = PointerDrift()
+                    return
+                }
+                if e.type == .mouseMoved && !self.drift.moved(dx: e.deltaX, dy: e.deltaY, at: e.timestamp) { return }
+                self.drift = PointerDrift()
+                let reason: String
+                switch e.type {
+                case .scrollWheel:
+                    // Momentum and end-of-gesture notifications can outlive the user's gesture.
+                    guard e.momentumPhase.isEmpty, e.scrollingDeltaX != 0 || e.scrollingDeltaY != 0 else { return }
+                    reason = "scroll"
+                case .keyDown: reason = "key press"
+                case .mouseMoved: reason = "pointer movement"
+                case .leftMouseDragged: reason = "drag"
+                default: reason = "mouse click"
+                }
+                onUserInput(reason)
             }
         }
     }

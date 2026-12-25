@@ -43,3 +43,16 @@ public struct FrameGate: Sendable {
 
     public mutating func reset() { last = nil }
 }
+
+/// The area that changed since the last frame that was really SENT. Frames held back by the rate limit still count.
+public struct ChangedArea: Sendable {
+    public private(set) var rect: [Int]?
+    public init() {}
+    public mutating func add(_ r: [Int]?) {
+        guard let r, r.count == 4 else { return }
+        guard let a = rect else { rect = r; return }
+        let x = min(a[0], r[0]), y = min(a[1], r[1])
+        rect = [x, y, max(a[0] + a[2], r[0] + r[2]) - x, max(a[1] + a[3], r[1] + r[3]) - y]
+    }
+    public mutating func take() -> [Int] { defer { rect = nil }; return rect ?? [] }
+}

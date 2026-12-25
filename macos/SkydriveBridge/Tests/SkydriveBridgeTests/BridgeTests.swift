@@ -72,7 +72,7 @@ func proposal(_ type: String, _ params: [String: JSONValue], risk: String = "low
     let ok = InspectedElement(role: "AXButton", title: "Open")
     let r1 = g.evaluate(p, currentSession: "sess0001", state: .active, nowMs: now, target: ok)
     let r2 = g.evaluate(p, currentSession: "sess0001", state: .active, nowMs: now, target: ok)
-    let r3 = g.evaluate(proposal("click", pt, expiresIn: -1), currentSession: "sess0001", state: .active, nowMs: now)
+    let r3 = g.evaluate(proposal("click", pt, expiresIn: -5_000), currentSession: "sess0001", state: .active, nowMs: now)
     let r4 = g.evaluate(proposal("click", pt, session: "other001"), currentSession: "sess0001", state: .active, nowMs: now)
     let r5 = g.evaluate(proposal("click", pt), currentSession: "sess0001", state: .paused, nowMs: now)
     let r6 = g.evaluate(proposal("click", pt), currentSession: "sess0001", state: .halted, nowMs: now)
@@ -109,20 +109,59 @@ func proposal(_ type: String, _ params: [String: JSONValue], risk: String = "low
 
 // MARK: - Stage 3: trusted Accessibility target
 
-@Test func clickWithoutVerifiedTargetNeedsConfirmation() {
-    var g = ActionGate()
+@Test func clickWithoutVerifiedTargetNeedsConfirmationInStrictMode() {
+    var g = ActionGate(mode: .strict)
     let r = g.evaluate(proposal("click", ["x": .number(5), "y": .number(5)]), currentSession: "sess0001", state: .active, nowMs: Envelope.nowMs(), target: nil)
     #expect(r == .needsConfirmation(["target element could not be verified"]))
 }
 
+@Test func routineAutonomyAllowsRoutineActionsAndConfirmsHighImpact() {
+    var g = ActionGate(mode: .routineAutonomous)
+    let now = Envelope.nowMs()
+    // Routine unverified browser link click, typing into search box, copy/paste, tab, and normal app open/close run without prompt
+    #expect(g.evaluate(proposal("click", ["x": .number(50), "y": .number(60), "target_label": .string("Search Results")]), currentSession: "sess0001", state: .active, nowMs: now, target: nil) == .allow)
+    #expect(g.evaluate(proposal("type_text", ["text": .string("openai skydive")]), currentSession: "sess0001", state: .active, nowMs: now, target: nil) == .allow)
+    #expect(g.evaluate(proposal("key_press", ["keys": .array([.string("cmd"), .string("v")])]), currentSession: "sess0001", state: .active, nowMs: now, target: nil) == .allow)
+    #expect(g.evaluate(proposal("key_press", ["keys": .array([.string("cmd"), .string("t")])]), currentSession: "sess0001", state: .active, nowMs: now, target: nil) == .allow)
+    #expect(g.evaluate(proposal("open_app", ["app": .string("Safari")]), currentSession: "sess0001", state: .active, nowMs: now, target: nil) == .allow)
+    #expect(g.evaluate(proposal("close_app", ["app": .string("Notes")]), currentSession: "sess0001", state: .active, nowMs: now, target: nil) == .allow)
+
+    // High-impact actions always require human confirmation
+    for (type, params) in [
+        ("click", ["x": .number(1), "y": .number(1), "target_label": .string("Pay Now")] as [String: JSONValue]),
+        ("click", ["x": .number(1), "y": .number(1), "target_label": .string("Delete Account")]),
+        ("click", ["x": .number(1), "y": .number(1), "target_label": .string("Install Extension")]),
+        ("click", ["x": .number(1), "y": .number(1), "target_label": .string("Privacy Settings")]),
+        ("type_text", ["text": .string("rm -rf ~/Documents")]),
+        ("close_app", ["app": .string("Finder")]),
+    ] {
+        let decision = g.evaluate(proposal(type, params), currentSession: "sess0001", state: .active, nowMs: now, target: nil)
+        guard case .needsConfirmation = decision else { Issue.record("\(type) \(params) must require confirmation, got \(decision)"); return }
+    }
+
+    // Password-field defense-in-depth: hint naming a password/secret field is rejected even when target == nil
+    let pwHint = g.evaluate(proposal("type_text", ["text": .string("secret"), "target_label": .string("Password")]), currentSession: "sess0001", state: .active, nowMs: now, target: nil)
+    guard case .reject = pwHint else { Issue.record("password hint must be rejected, got \(pwHint)"); return }
+
+    // If Accessibility is not trusted (axTrusted == false) and target == nil, type_text asks confirmation
+    var gNoAX = ActionGate(mode: .routineAutonomous, axTrusted: false)
+    let noAXType = gNoAX.evaluate(proposal("type_text", ["text": .string("hello")]), currentSession: "sess0001", state: .active, nowMs: now, target: nil)
+    guard case .needsConfirmation = noAXType else { Issue.record("untrusted AX must confirm type_text, got \(noAXType)"); return }
+}
+
 @Test func trustedSensitiveNameOverridesHarmlessBrainHint() {
-    var g = ActionGate()
-    // The brain claims "Open"; Accessibility says the element is "Send". Swift's own reading wins.
     let p = proposal("click", ["x": .number(5), "y": .number(5), "target_label": .string("Open")])
-    guard case .needsConfirmation(let reasons) = g.evaluate(p, currentSession: "sess0001", state: .active, nowMs: Envelope.nowMs(),
-                                                           target: InspectedElement(role: "AXButton", title: "Send")) else { Issue.record("must confirm"); return }
-    #expect(reasons.contains { $0.contains("Send") })
-    #expect(reasons.contains { $0.contains("does not match") })
+    var gAuto = ActionGate(mode: .routineAutonomous)
+    // The brain claims "Open"; Accessibility says the element is "Send". Swift's own reading wins in BOTH modes.
+    guard case .needsConfirmation(let autoReasons) = gAuto.evaluate(p, currentSession: "sess0001", state: .active, nowMs: Envelope.nowMs(),
+                                                                   target: InspectedElement(role: "AXButton", title: "Send")) else { Issue.record("must confirm"); return }
+    #expect(autoReasons.contains { $0.contains("Send") })
+
+    var gStrict = ActionGate(mode: .strict)
+    guard case .needsConfirmation(let strictReasons) = gStrict.evaluate(p, currentSession: "sess0001", state: .active, nowMs: Envelope.nowMs(),
+                                                                       target: InspectedElement(role: "AXButton", title: "Send")) else { Issue.record("must confirm"); return }
+    #expect(strictReasons.contains { $0.contains("Send") })
+    #expect(strictReasons.contains { $0.contains("does not match") })
 }
 
 @Test func typingIntoSecureFieldIsRefused() {
@@ -199,4 +238,16 @@ func proposal(_ type: String, _ params: [String: JSONValue], risk: String = "low
     let s = InMemorySecretStore()
     let a = try s.loadOrCreate(), b = try s.loadOrCreate()
     #expect(a == b); #expect(a.count == 64); #expect(Data(hexString: a) != nil)
+}
+
+@Test func adHocBuildsNeverReadTheBrainSecretFromTheKeychain() {
+    #expect(brainSecretStore(infoDictionary: ["SkydriveSessionSecret": true]) is InMemorySecretStore)
+    #expect(brainSecretStore(infoDictionary: [:]) is KeychainSecretStore)
+    #expect(brainSecretStore(infoDictionary: nil) is KeychainSecretStore)
+}
+
+@Test func wireTextFitsByteBudgetWithoutSplittingCharacters() {
+    #expect("中文中文".protocolPrefix(7) == "中文")
+    #expect("a👩🏽‍💻b".protocolPrefix(5) == "a")
+    #expect("cancel".protocolPrefix(6) == "cancel")
 }

@@ -2,14 +2,18 @@
 // Run from a terminal that already has Screen Recording and Accessibility permission:
 //   swift run skydrive-probe            (all checks)
 //   swift run skydrive-probe capture    (A + B only: no input events at all)
+//   swift run skydrive-probe live       (D only)
 // A. ScreenCaptureKit through ScreenCapturer: frame rate, size, JPEG, sequencing, change gating, stop.
 // B. Production AppModel + ScreenFrameSource + the real Node brain (scripted planner, not AI): frames cross the binary
 //    WebSocket, capture stops on pause and on emergency stop, and frame geometry is dropped when capture stops.
 // C. ComputerExecutor against a test window THIS PROCESS opens (a button, a text field, a password field):
 //    clicks and typing only ever land on that window; nothing else on the Mac is touched.
+// D. The whole path with the local planner: a request sent while the bar has the keyboard, real capture, real control names,
+//    the real brain and gate, acting on a separate fixture app. Events are addressed to that process only.
 // Never captures to disk; frames are counted and discarded. Uses an in-memory brain secret (no Keychain).
 import AppKit
 import ApplicationServices
+import SkydriveAccessibility
 import SkydriveCapture
 import SkydriveExecutor
 import SkydriveBrainClient
@@ -190,9 +194,123 @@ final class FrameLog: @unchecked Sendable {
     tw.window.orderOut(nil)
 }
 
+// MARK: D. whole path on a separate fixture app
+
+/// Runs as the child process. Reports what reached it, one line per event.
+@MainActor final class Fixture: NSObject, NSTextViewDelegate {
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+    let text = NSTextView(frame: NSRect(x: 20, y: 20, width: 380, height: 130))
+    func log(_ s: String) { print(s); fflush(stdout) }
+    func start() {
+        window.title = "Skydrive probe: fixture (safe to ignore)"
+        let b = NSButton(title: "Fixture Button", target: self, action: #selector(press)); b.frame = NSRect(x: 20, y: 180, width: 200, height: 32)
+        window.contentView?.addSubview(b)
+        let menu = NSMenu(), item = NSMenuItem(), sub = NSMenu(title: "File")
+        let new = NSMenuItem(title: "New", action: #selector(newDoc), keyEquivalent: "n"); new.target = self
+        sub.addItem(new); item.submenu = sub; menu.addItem(NSMenuItem()); menu.addItem(item); NSApp.mainMenu = menu
+        text.delegate = self; text.isAutomaticTextReplacementEnabled = false
+        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+    }
+    @objc func press() { log("press") }
+    @objc func newDoc() { text.string = ""; window.contentView?.addSubview(text); window.makeFirstResponder(text); log("new") }
+    func textDidChange(_ n: Notification) { log("text " + text.string) }
+}
+
+final class FixtureProcess: AppOpening, @unchecked Sendable {
+    let lock = NSLock(); var proc: Process?; var lines: [(String, Double)] = []
+    var pid: pid_t { lock.withLock { proc?.processIdentifier ?? 0 } }
+    var isFront: Bool { pid != 0 && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+    func openApp(named: String) -> ExecResult {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = Bundle.main.executableURL; p.arguments = ["fixture"]; p.standardOutput = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let s = String(decoding: h.availableData, as: UTF8.self)
+            self?.lock.withLock { for l in s.split(separator: "\n") { self?.lines.append((String(l), nowS())) } }
+        }
+        do { try p.run() } catch { return .init(ok: false, via: "none", error: "\(error)") }
+        lock.withLock { proc = p }
+        return .init(ok: true, via: "fixture")
+    }
+    func closeApp(named: String) -> ExecResult { .init(ok: false, via: "none", error: "not in the probe") }
+    func openURL(_ url: URL, inApp: String?) -> ExecResult { .init(ok: false, via: "none", error: "not in the probe") }
+    func time(of l: String) -> Double? { lock.withLock { lines.last { $0.0 == l }?.1 } }
+    func count(_ l: String) -> Int { lock.withLock { lines.filter { $0.0 == l }.count } }
+}
+final class FixturePoster: EventPoster { let f: FixtureProcess; init(_ f: FixtureProcess) { self.f = f }; func post(_ e: CGEvent) { if f.pid != 0 { e.postToPid(f.pid) } } }
+/// Real Accessibility actions, but only while the fixture is the app in front.
+final class FixtureAX: AXActing {
+    let f: FixtureProcess, ax = SystemAX(); init(_ f: FixtureProcess) { self.f = f }
+    func axClick(at p: CGPoint) -> String? { f.isFront ? ax.axClick(at: p) : nil }
+    func axInsert(_ t: String) -> String? { f.isFront ? ax.axInsert(t) : nil }
+    func focusedIsSecure() -> Bool { ax.focusedIsSecure() }
+}
+
+@MainActor func probeLive() async {
+    print("D. Whole path: bar has the keyboard -> local planner -> fixture app")
+    guard AXIsProcessTrusted(), ScreenCapturer.hasPermission else { check(false, "permissions present for this process"); return }
+    let repo = URL(fileURLWithPath: #filePath).pathComponents.dropLast(5).joined(separator: "/").replacingOccurrences(of: "//", with: "/")
+    guard let node = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first(where: FileManager.default.isExecutableFile(atPath:)) else { check(false, "node found"); return }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("skydrive-probe-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var settings = BrainLaunchSettings(repoRoot: URL(fileURLWithPath: repo), node: URL(fileURLWithPath: node))
+    settings.port = Int.random(in: 30000...39999); settings.lockFile = dir.appendingPathComponent("brain.lock")
+    let fx = FixtureProcess(), frames = FrameMappingStore()
+    defer { fx.lock.withLock { fx.proc }?.terminate() }
+    let model = AppModel(secretStore: InMemorySecretStore(), makeLauncher: { [settings] in try settings.supervisor(planner: .local) },
+                         targetResolver: AppModel.liveTargetResolver(frames: frames), frames: frames, frameSource: ScreenFrameSource(),
+                         executor: ComputerExecutor(poster: FixturePoster(fx), ax: FixtureAX(fx), opener: fx),
+                         elementsCollector: { AXElementCollector.collectFrontmost() })
+    defer { model.shutdown() }
+    model.executionEnabled = true
+    let panel = ControlBarPanel(width: 360, height: 50), field = NSTextField(frame: NSRect(x: 10, y: 10, width: 340, height: 28))
+    panel.contentView?.addSubview(field); panel.setFrameTopLeftPoint(NSPoint(x: 560, y: (NSScreen.main?.visibleFrame.maxY ?? 900) - 4))
+    defer { panel.orderOut(nil) }
+    func ask(_ t: String, release: Bool = true) async -> (String, Double) {
+        panel.orderFrontRegardless(); panel.makeKey(); panel.makeFirstResponder(field) // as if the user had just typed it
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        check(panel.isKeyWindow, "bar has the keyboard before \"\(t)\"")
+        model.onYieldKeyboard = release ? { panel.releaseKeyboard() } : nil
+        let n = model.transcript.count, t0 = nowS()
+        _ = model.send(t)
+        _ = await waitUntil(20) { model.transcript.dropFirst(n).contains { $0.kind == .assistant && $0.done } }
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        return (model.transcript.last { $0.kind == .assistant }?.text ?? "", t0)
+    }
+    func ms(_ line: String, _ t0: Double) -> String { fx.time(of: line).map { String(format: "%.0f ms", ($0 - t0) * 1000) } ?? "never" }
+    model.startBrain(); _ = await waitUntil(10) { model.phase == .ready }
+    model.startSession(); check(await waitUntil(8) { model.phase == .active }, "session active")
+
+    let hello = "Hello from the assistant clone."
+    let (r1, t1) = await ask("open skydrive-probe then press cmd+n then type \"\(hello)\"")
+    check(fx.count("new") == 1, "cmd+n reached the opened app"); check(fx.time(of: "text " + hello) != nil, "the text arrived exactly")
+    print("  whole three-step request: \(ms("text " + hello, t1))"); if failures > 0 { print("  reply: \(r1)") }
+    let (r2, _) = await ask("press cmd+n", release: false)
+    check(fx.count("new") == 1 && r2.contains("own windows"), "control: without the fix the key press is refused")
+    let priorNew = fx.count("new")
+    let (r3, t3) = await ask("press cmd+n")
+    check(fx.count("new") == priorNew + 1, "a single key press works right after typing in the bar"); print("  send to app event: \(ms("new", t3))"); if fx.count("new") != priorNew + 1 { print("  reply: \(r3)") }
+    let (r4, t4) = await ask("click Fixture Button")
+    check(fx.count("press") == 1, "click by name pressed the button once"); print("  send to app event: \(ms("press", t4))"); if fx.count("press") != 1 { print("  reply: \(r4)") }
+    _ = await ask(#"click link "Fixture Button""#)
+    check(fx.count("press") == 1, "wrong role did not click the button")
+    _ = await ask(#"click button "Fixture Button""#)
+    check(fx.count("press") == 2, "explicit button role pressed exactly once")
+    let (r5, _) = await ask("what's on my screen")
+    check(r5.contains("Fixture Button"), "describes the app in front")
+}
+
 let app = NSApplication.shared
+if CommandLine.arguments.contains("fixture") {
+    app.setActivationPolicy(.regular)
+    let f = Fixture()
+    DispatchQueue.main.async { f.start() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 90) { exit(0) } // never outlives a crashed probe for long
+    app.run()
+}
 app.setActivationPolicy(.accessory)
 Task { @MainActor in
+    if CommandLine.arguments.contains("live") { await probeLive(); print(failures == 0 ? "ALL LIVE CHECKS PASSED" : "\(failures) CHECK(S) FAILED"); exit(failures == 0 ? 0 : 1) }
     await probeCapture()
     await probeAppModel()
     if !onlyCapture { await probeExecutor() }

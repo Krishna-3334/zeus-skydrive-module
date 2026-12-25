@@ -5,6 +5,7 @@
 //   {"action":"models", "provider":"ollama", "base_url"?}
 // "test" lists the provider's models (an authenticated request that spends no tokens) and reports what Zeus knows
 // about the chosen model. Output never contains the key.
+import { signIn } from './providers/codex.js';
 import { catalog, capabilities, createProbe, createProvider, providerById } from './providers/index.js';
 import { readStdinLines } from './run.js';
 import { makeRedactor } from './providers/http.js';
@@ -15,6 +16,10 @@ export async function handle(req, deps = {}) {
   const redact = makeRedactor(req?.api_key);
   try {
     if (req?.action === 'catalog') return { ok: true, providers: catalog() };
+    if (req?.action === 'login' && req.provider === 'codex') {
+      await signIn();
+      req = { ...req, action: 'test' };
+    }
     if (req?.action !== 'test' && req?.action !== 'models') return { ok: false, kind: 'config', error: 'unknown action' };
     const p = providerById(req.provider);
     const probe = createProbe(req, deps);

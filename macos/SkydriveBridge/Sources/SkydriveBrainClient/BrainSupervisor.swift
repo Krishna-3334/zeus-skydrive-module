@@ -116,7 +116,7 @@ public final class BrainSupervisor: @unchecked Sendable {
         return try spawn(secret: secret)
     }
 
-    private func childEnvironment() throws -> [String: String] {
+    func childEnvironment() throws -> [String: String] {
         var env: [String: String] = [
             "PATH": "/usr/bin:/bin",
             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,

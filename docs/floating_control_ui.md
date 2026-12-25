@@ -12,7 +12,7 @@ Files: `Sources/SkydriveApp/ControlBarController.swift` (window), `Sources/Skydr
 |---|---|
 | Floating control at the top centre | Same: top of the visible frame (below the menu bar), centred |
 | Can be dragged to either top corner | Drag anywhere; on release it snaps to left, centre or right at the top of that display, and the choice is saved. Also settable in Settings › General. |
-| Ctrl+Space toggles a session | ⌃Space shows or hides the bar and focuses the text field. It does **not** start a session: starting one with no instruction is meaningless while no AI exists. If macOS has ⌃Space for input sources, registration fails and Settings says so. |
+| Ctrl+Space toggles a session | ⇧Space shows or hides the bar and focuses the text field. It does **not** start a session: starting one with no instruction is meaningless while no AI exists. If another app has reserved ⇧Space, registration fails and Settings says so. |
 | Esc twice within 1 s exits | Same (see `application_state_machine.md`) |
 | Stop button; Continue / Return resumes | Stop button; the primary button reads Continue when paused |
 | Its exact look is unknown | Our own design (below), not a copy |

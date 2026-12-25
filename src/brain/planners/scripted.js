@@ -3,6 +3,7 @@
 // Opt-in only: SKYDRIVE_BRAIN_PLANNER=scripted (the macOS app labels it "Scripted test planner, not AI").
 //   "[hold]"    in the instruction: keep running until cancelled (to test stop/pause mid-instruction)
 //   "[propose]" in the instruction: propose one click (the Swift app decides: skip, confirm, execute or deny)
+//   "[withdraw]" with "[propose]": take the proposal back after a moment (as a live model may), then finish
 //   "[frame]"   in the instruction: report the newest screen frame the brain has received (size only)
 export const SCRIPTED_PLANNER_NAME = 'scripted';
 
@@ -18,7 +19,11 @@ export async function scriptedPlanner(ctx) {
     return { summary: f ? `fixture saw frame ${f.meta.width}x${f.meta.height}` : 'fixture saw no frame' };
   }
   if (ctx.instruction.text.includes('[propose]')) {
-    const r = await ctx.propose('click', { x: 100, y: 200, target_label: 'Send' });
+    const c = new AbortController();
+    if (ctx.instruction.text.includes('[withdraw]')) setTimeout(() => c.abort(), 400);
+    let r;
+    try { r = await ctx.propose('click', { x: 100, y: 200, target_label: 'Send' }, { signal: c.signal }); }
+    catch (e) { if (e.code !== 'action_withdrawn') throw e; await new Promise((res) => setTimeout(res, 300)); return { summary: 'fixture withdrew the action' }; }
     return { summary: `fixture finished; client reported ${r.status}` };
   }
   return { summary: 'fixture finished' };

@@ -42,7 +42,7 @@ SkydriveApp (@main, SwiftUI App)
      │   └─ BrainClient        (WebSocket, reconnect, reattach; shares the SafetyController)
      ├─ ControlBarController ── ControlBarPanel (NSPanel) ── ControlBarView (SwiftUI)
      ├─ SettingsWindowController ── SettingsView (SwiftUI TabView)
-     ├─ HotKeyCenter (Carbon RegisterEventHotKey: ⌃Space, Esc while a session exists)
+     ├─ HotKeyCenter (Carbon RegisterEventHotKey: ⇧Space, Esc while a session exists)
      └─ local NSEvent key monitor (Esc when our windows have focus)
 ```
 
@@ -91,6 +91,6 @@ open "build/Zeus Skydrive.app"
 | A SwiftPM executable wrapped by a script, not an Xcode project | Keeps one package, buildable and testable from the command line. No new tooling or dependency. |
 | A separate `SkydriveAppCore` library | The state machine and brain wiring are testable with `swift test` without launching UI. |
 | Our own `NSWindow` for Settings, not the SwiftUI `Settings` scene | The `Settings` scene is unreliable to open from a menu-bar-only (accessory) app and from a non-activating panel. |
-| Carbon `RegisterEventHotKey` for ⌃Space and Esc | Works without Accessibility or Input Monitoring permission. Esc is grabbed only while a session exists. |
+| Carbon `RegisterEventHotKey` for ⇧Space and Esc | Works without Accessibility or Input Monitoring permission. Esc is grabbed only while a session exists. |
 | One `SafetyController` per app run | An emergency stop works even before any client exists, and survives client replacement on brain restart. |
 | Stop button = local halt plus `safety.emergency_stop` | Ending a session must be immediate and local. The difference from Esc-Esc is only the recorded reason. |

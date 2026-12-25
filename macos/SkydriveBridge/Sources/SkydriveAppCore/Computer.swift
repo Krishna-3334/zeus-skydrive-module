@@ -11,7 +11,7 @@ public final class FrameMappingStore: @unchecked Sendable {
     private var map: [String: (m: FrameMapping, at: Date)] = [:]
     private let limit: Int
     private let now: @Sendable () -> Date
-    public init(limit: Int = 16, now: @escaping @Sendable () -> Date = Date.init) { self.limit = limit; self.now = now }
+    public init(limit: Int = 240, now: @escaping @Sendable () -> Date = Date.init) { self.limit = limit; self.now = now }
 
     public func record(_ id: String, _ m: FrameMapping) {
         lock.withLock {
@@ -62,10 +62,58 @@ public final class ScreenFrameSource: FrameSource, @unchecked Sendable {
 
 /// What the overlay should show. Points are Quartz global (top-left origin of the main display).
 public struct OverlayCue: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable { case proposed, confirming, executing, done, refused }
+    public enum Kind: Equatable, Sendable { case proposed, confirming, executing, done, refused, annotation }
+    public enum Shape: Equatable, Sendable {
+        case point
+        case circle(radius: CGFloat)
+        case arrow(from: CGPoint)
+        case highlight(rect: CGRect)
+        case explain
+        case clear
+    }
     public var kind: Kind
+    public var shape: Shape
     public var point: CGPoint?
     public var label: String
+    public var persistent: Bool
+
+    public init(kind: Kind, shape: Shape = .point, point: CGPoint?, label: String, persistent: Bool = false) {
+        self.kind = kind; self.shape = shape; self.point = point; self.label = label; self.persistent = persistent
+    }
+}
+
+public enum ActionSpeed: String, CaseIterable, Sendable, Identifiable {
+    case deliberate, balanced, fast
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .deliberate: "Deliberate"
+        case .balanced: "Balanced"
+        case .fast: "Fast"
+        }
+    }
+    public var stepDelaySeconds: TimeInterval {
+        switch self {
+        case .deliberate: 0.35
+        case .balanced: 0.12
+        case .fast: 0.02
+        }
+    }
+}
+
+public enum OverlayAccentColor: String, CaseIterable, Sendable, Identifiable {
+    case blue, emerald, amber, violet, rose
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public struct UsageTotals: Equatable, Sendable {
+    public var requests: Int = 0
+    public var instantCommands: Int = 0
+    public var promptTokens: Int = 0
+    public var completionTokens: Int = 0
+    public var totalTokens: Int = 0
+    public init() {}
 }
 
 public struct PendingConfirmation: Equatable, Sendable {

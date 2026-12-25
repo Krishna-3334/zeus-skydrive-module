@@ -16,10 +16,116 @@ import Foundation
 public let skydriveEventTag: Int64 = 0x534B_4452_4956_4531 // "SKDRIVE1"
 
 public enum ExecAction: Equatable, Sendable {
-    case click(CGPoint), doubleClick(CGPoint), movePointer(CGPoint)
+    case click(CGPoint), doubleClick(CGPoint), rightClick(CGPoint), drag(from: CGPoint, to: CGPoint), movePointer(CGPoint)
     case scroll(CGPoint, dx: Int32, dy: Int32)
     case typeText(String)
     case keyPress([String])
+    case openApp(String)
+    case closeApp(String)
+    case openURL(URL, app: String?)
+}
+
+public protocol AppOpening: Sendable {
+    func openApp(named name: String) -> ExecResult
+    func closeApp(named name: String) -> ExecResult
+    func openURL(_ url: URL, inApp appName: String?) -> ExecResult
+}
+
+public struct WorkspaceAppOpener: AppOpening {
+    public init() {}
+    private func findAppURL(named name: String) -> URL? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("..") else { return nil }
+        let fm = FileManager.default
+        let searchDirs = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            NSHomeDirectory() + "/Applications",
+        ]
+        for dir in searchDirs {
+            let direct = URL(fileURLWithPath: dir).appendingPathComponent("\(trimmed).app")
+            if fm.fileExists(atPath: direct.path) { return direct }
+            if let items = try? fm.contentsOfDirectory(atPath: dir) {
+                if let match = items.first(where: { $0.lowercased() == "\(trimmed.lowercased()).app" }) {
+                    return URL(fileURLWithPath: dir).appendingPathComponent(match)
+                }
+            }
+        }
+        if let running = NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return running.bundleURL
+        }
+        return nil
+    }
+    public func openApp(named name: String) -> ExecResult {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("..") else {
+            return .init(ok: false, via: "none", error: "invalid app name")
+        }
+        if let url = findAppURL(named: trimmed) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            let sem = DispatchSemaphore(value: 0)
+            final class Box: @unchecked Sendable { var error: Error? }
+            let box = Box()
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, err in
+                box.error = err
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 3.0)
+            if let err = box.error { return .init(ok: false, via: "none", error: err.localizedDescription) }
+            return .init(ok: true, via: "workspace-open")
+        }
+        if let running = NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            let ok = running.activate()
+            return ok ? .init(ok: true, via: "workspace-activate") : .init(ok: false, via: "none", error: "could not activate \(trimmed)")
+        }
+        return .init(ok: false, via: "none", error: "application \"\(trimmed)\" not found")
+    }
+
+    public func closeApp(named name: String) -> ExecResult {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("..") else {
+            return .init(ok: false, via: "none", error: "invalid app name")
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard let running = NSWorkspace.shared.runningApplications.first(where: {
+            $0.processIdentifier != ownPID &&
+            ($0.localizedName ?? "").caseInsensitiveCompare(trimmed) == .orderedSame
+        }) else {
+            return .init(ok: false, via: "none", error: "application \"\(trimmed)\" is not running")
+        }
+        guard running.bundleIdentifier != "com.apple.finder" else {
+            return .init(ok: false, via: "none", error: "refused to quit Finder")
+        }
+        let ok = running.terminate()
+        return ok ? .init(ok: true, via: "workspace-terminate") : .init(ok: false, via: "none", error: "could not quit \(trimmed)")
+    }
+
+    public func openURL(_ url: URL, inApp appName: String?) -> ExecResult {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return .init(ok: false, via: "none", error: "only http/https URLs are allowed")
+        }
+        if let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let appURL = findAppURL(named: appName) else {
+                return .init(ok: false, via: "none", error: "browser \"\(appName)\" not found")
+            }
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            let sem = DispatchSemaphore(value: 0)
+            final class Box: @unchecked Sendable { var error: Error? }
+            let box = Box()
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg) { _, err in
+                box.error = err
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 3.0)
+            if let err = box.error { return .init(ok: false, via: "none", error: err.localizedDescription) }
+            return .init(ok: true, via: "workspace-open-url")
+        }
+        let ok = NSWorkspace.shared.open(url)
+        return ok ? .init(ok: true, via: "workspace-open-url") : .init(ok: false, via: "none", error: "could not open \(url.absoluteString)")
+    }
 }
 
 public struct ExecResult: Equatable, Sendable {
@@ -61,28 +167,65 @@ public protocol AXActing {
 public final class ComputerExecutor {
     public let poster: EventPoster
     public let ax: AXActing?
+    public let opener: AppOpening
     public var preferAX = true
 
-    public init(poster: EventPoster = CGEventPoster(), ax: AXActing? = SystemAX()) { self.poster = poster; self.ax = ax }
+    public init(poster: EventPoster = CGEventPoster(), ax: AXActing? = SystemAX(), opener: AppOpening = WorkspaceAppOpener()) {
+        self.poster = poster; self.ax = ax; self.opener = opener
+    }
 
     public func execute(_ action: ExecAction) -> ExecResult {
         switch action {
         case .click(let p):
             guard p.x.isFinite, p.y.isFinite else { return .init(ok: false, via: "none", error: "invalid point") }
             if preferAX, let via = ax?.axClick(at: p) { return .init(ok: true, via: via) }
-            mouse(.leftMouseDown, at: p, clicks: 1); mouse(.leftMouseUp, at: p, clicks: 1)
+            if let err = ensureEventPermission() { return err }
+            prepareLiveClick(at: p)
+            mouse(.leftMouseDown, at: p, clicks: 1)
+            settleLiveEvent()
+            mouse(.leftMouseUp, at: p, clicks: 1)
             return .init(ok: true, via: "events")
         case .doubleClick(let p):
             guard p.x.isFinite, p.y.isFinite else { return .init(ok: false, via: "none", error: "invalid point") }
+            if let err = ensureEventPermission() { return err }
+            prepareLiveClick(at: p)
             mouse(.leftMouseDown, at: p, clicks: 1); mouse(.leftMouseUp, at: p, clicks: 1)
+            settleLiveEvent()
             mouse(.leftMouseDown, at: p, clicks: 2); mouse(.leftMouseUp, at: p, clicks: 2)
             return .init(ok: true, via: "events")
+        case .rightClick(let p):
+            guard p.x.isFinite, p.y.isFinite else { return .init(ok: false, via: "none", error: "invalid point") }
+            if let err = ensureEventPermission() { return err }
+            prepareLiveClick(at: p)
+            mouse(.rightMouseDown, at: p, clicks: 1, button: .right)
+            settleLiveEvent()
+            mouse(.rightMouseUp, at: p, clicks: 1, button: .right)
+            return .init(ok: true, via: "events")
+        case .drag(let from, let to):
+            guard from.x.isFinite, from.y.isFinite, to.x.isFinite, to.y.isFinite else {
+                return .init(ok: false, via: "none", error: "invalid drag points")
+            }
+            if let err = ensureEventPermission() { return err }
+            mouse(.mouseMoved, at: from, clicks: 0)
+            mouse(.leftMouseDown, at: from, clicks: 1)
+            let steps = 8
+            for i in 1...steps {
+                let t = Double(i) / Double(steps)
+                let pt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+                mouse(.leftMouseDragged, at: pt, clicks: 1)
+            }
+            mouse(.leftMouseUp, at: to, clicks: 1)
+            return .init(ok: true, via: "events")
         case .movePointer(let p):
+            if let err = ensureEventPermission() { return err }
             mouse(.mouseMoved, at: p, clicks: 0)
             return .init(ok: true, via: "events")
         case .scroll(let p, let dx, let dy):
+            if let err = ensureEventPermission() { return err }
             mouse(.mouseMoved, at: p, clicks: 0)
-            guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
+            // Zeus uses positive page offsets for down. Quartz uses positive wheel motion for up.
+            let verticalWheel = Int32(clamping: -Int64(dy))
+            guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: verticalWheel, wheel2: dx, wheel3: 0) else {
                 return .init(ok: false, via: "none", error: "could not create scroll event")
             }
             e.location = p
@@ -90,14 +233,83 @@ public final class ComputerExecutor {
             return .init(ok: true, via: "events")
         case .typeText(let text):
             if ax?.focusedIsSecure() == true { return .init(ok: false, via: "none", error: "refused: password field") }
+            if let system = ax as? SystemAX, let field = system.chromeAddressField() {
+                if let err = ensureEventPermission() { return err }
+                guard !text.isEmpty, !text.contains(where: { $0.isNewline || $0 == "\t" }),
+                      let prefix = system.addressPrefix(field) else {
+                    return .init(ok: false, via: "events", error: "Cannot verify Chrome address selection")
+                }
+                for character in text {
+                    guard let current = system.chromeAddressField(), CFEqual(current, field) else {
+                        return .init(ok: false, via: "events", error: "Chrome address bar lost focus")
+                    }
+                    if let (code, flags) = Self.addressKey(character) {
+                        key(code, down: true, flags: flags)
+                        settleLiveEvent()
+                        key(code, down: false, flags: flags)
+                    } else {
+                        typeUnicode(String(character))
+                    }
+                    settleLiveEvent()
+                }
+                let expected = prefix + text
+                for _ in 0..<12 {
+                    guard let current = system.chromeAddressField(), CFEqual(current, field) else { break }
+                    if system.addressValue(field)?.hasPrefix(expected) == true {
+                        return .init(ok: true, via: "chrome-keys")
+                    }
+                    usleep(20_000)
+                }
+                return .init(ok: false, via: "chrome-keys", error: "Chrome did not confirm the typed address. Check the field before continuing.")
+            }
             if preferAX, let via = ax?.axInsert(text) { return .init(ok: true, via: via) }
+            if let err = ensureEventPermission() { return err }
             typeUnicode(text)
             return .init(ok: true, via: "events")
         case .keyPress(let keys):
             guard let (code, flags) = Self.chord(keys) else { return .init(ok: false, via: "none", error: "unknown key in \(keys)") }
-            key(code, down: true, flags: flags); key(code, down: false, flags: flags)
+            if let err = ensureEventPermission() { return err }
+            key(code, down: true, flags: flags)
+            settleLiveEvent()
+            key(code, down: false, flags: flags)
             return .init(ok: true, via: "events")
+        case .openApp(let app):
+            return opener.openApp(named: app)
+        case .closeApp(let app):
+            return opener.closeApp(named: app)
+        case .openURL(let url, let app):
+            return opener.openURL(url, inApp: app)
         }
+    }
+
+    private func ensureEventPermission() -> ExecResult? {
+        guard poster is CGEventPoster else { return nil }
+        guard AXIsProcessTrusted() else {
+            return .init(ok: false, via: "none", error: "Accessibility permission is off for Zeus Skydrive. Enable it in System Settings › Privacy & Security › Accessibility.")
+        }
+        return nil
+    }
+
+    private func prepareLiveClick(at p: CGPoint) {
+        guard poster is CGEventPoster else { return }
+        if AXIsProcessTrusted() {
+            var hit: AXUIElement?
+            if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &hit) == .success, let hit {
+                var pid: pid_t = 0
+                AXUIElementGetPid(hit, &pid)
+                if pid != 0, pid != ProcessInfo.processInfo.processIdentifier,
+                   let app = NSRunningApplication(processIdentifier: pid), !app.isActive {
+                    app.activate()
+                    usleep(40_000)
+                }
+            }
+        }
+        mouse(.mouseMoved, at: p, clicks: 0)
+        usleep(12_000)
+    }
+
+    private func settleLiveEvent() {
+        if poster is CGEventPoster { usleep(12_000) }
     }
 
     // MARK: events
@@ -107,8 +319,8 @@ public final class ComputerExecutor {
         poster.post(e)
     }
 
-    private func mouse(_ type: CGEventType, at p: CGPoint, clicks: Int64) {
-        guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return }
+    private func mouse(_ type: CGEventType, at p: CGPoint, clicks: Int64, button: CGMouseButton = .left) {
+        guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: button) else { return }
         if clicks > 0 { e.setIntegerValueField(.mouseEventClickState, value: clicks) }
         tagAndPost(e)
     }
@@ -119,19 +331,31 @@ public final class ComputerExecutor {
         tagAndPost(e)
     }
 
-    /// Layout-independent typing: each chunk carries its own Unicode string.
+    /// Layout-independent typing: each chunk carries its own Unicode string, never splitting a UTF-16 surrogate pair.
     private func typeUnicode(_ text: String) {
         let units = Array(text.utf16)
         var i = 0
         while i < units.count {
-            let chunk = Array(units[i..<min(i + 16, units.count)])
+            var end = min(i + 16, units.count)
+            if end < units.count, end > i + 1, UTF16.isLeadSurrogate(units[end - 1]) {
+                end -= 1
+            }
+            let chunk = Array(units[i..<end])
             for down in [true, false] {
                 guard let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { continue }
                 chunk.withUnsafeBufferPointer { e.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: $0.baseAddress) }
                 tagAndPost(e)
             }
-            i += 16
+            i = end
         }
+    }
+
+    static func addressKey(_ c: Character) -> (CGKeyCode, CGEventFlags)? {
+        let shifted = Dictionary(uniqueKeysWithValues: zip("~!@#$%^&*()_+{}|:\"<>?", "`1234567890-=[]\\;',./"))
+        if let key = shifted[c] { return chord(["shift", String(key)]) }
+        if c == " " { return chord(["space"]) }
+        guard c.isASCII else { return nil }
+        return chord(c.isUppercase ? ["shift", c.lowercased()] : [String(c)])
     }
 
     static let modifierFlags: [String: CGEventFlags] = [
@@ -148,6 +372,11 @@ public final class ComputerExecutor {
         "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X, "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
         "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6,
         "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+        "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
+        ";": kVK_ANSI_Semicolon, "'": kVK_ANSI_Quote, ",": kVK_ANSI_Comma, ".": kVK_ANSI_Period,
+        "/": kVK_ANSI_Slash, "`": kVK_ANSI_Grave, "\\": kVK_ANSI_Backslash,
+        "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3, "f4": kVK_F4, "f5": kVK_F5, "f6": kVK_F6,
+        "f7": kVK_F7, "f8": kVK_F8, "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12,
     ]
 
     /// ["cmd","shift","t"] -> (keycode of t, cmd+shift). Exactly one non-modifier key.
@@ -167,9 +396,14 @@ public final class ComputerExecutor {
 /// The real accessibility route (Freefall's AX-first algorithm). Requires the Accessibility permission;
 /// without it every call returns nil/false and the executor falls back to events (which also need it).
 public final class SystemAX: AXActing {
-    public init() {}
+    /// macOS turns this on while a password field has the keyboard. It works even when an app hides its controls.
+    private let secureInput: () -> Bool
+    private let readFocus: (() -> AXUIElement?)?
+    public init(secureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() }, readFocus: (() -> AXUIElement?)? = nil) {
+        self.secureInput = secureInput; self.readFocus = readFocus
+    }
     static let pressRoles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuBarItem", "AXPopUpButton",
-                                          "AXLink", "AXDisclosureTriangle", "AXTab", "AXCell", "AXMenuButton"]
+                                          "AXDisclosureTriangle", "AXTab", "AXMenuButton"]
     static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
 
     private func attr(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -184,13 +418,22 @@ public final class SystemAX: AXActing {
     }
     private func isSecure(_ e: AXUIElement) -> Bool { subrole(e) == "AXSecureTextField" || role(e) == "AXSecureTextField" }
     private func focused() -> AXUIElement? {
+        if let readFocus { return readFocus() }
         guard let v = attr(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute) else { return nil }
         return (v as! AXUIElement) // CF type: the cast always succeeds for this attribute
     }
 
     public func axClick(at p: CGPoint) -> String? {
         var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &hit) == .success, var node = hit else { return nil }
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &hit) == .success, let first = hit else { return nil }
+        // Web content (Chrome, Safari, Electron): AXPress on web elements often no-ops; use real mouse clicks instead.
+        var probe: AXUIElement? = first
+        for _ in 0..<10 {
+            guard let el = probe else { break }
+            if role(el) == "AXWebArea" { return nil }
+            probe = attr(el, kAXParentAttribute).map { $0 as! AXUIElement }
+        }
+        var node = first
         for _ in 0..<4 {
             let r = role(node)
             if Self.textRoles.contains(r) {
@@ -205,6 +448,35 @@ public final class SystemAX: AXActing {
         return nil
     }
 
+    // Chrome may display AXSelectedText without updating its navigation model.
+    func addressValue(_ field: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &value)
+        return value as? String
+    }
+
+    func addressPrefix(_ field: AXUIElement) -> String? {
+        guard let text = addressValue(field), !text.isEmpty else { return "" }
+        var selection: CFTypeRef?
+        var range = CFRange()
+        guard AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &selection) == .success,
+              let selection, CFGetTypeID(selection) == AXValueGetTypeID(),
+              AXValueGetValue(selection as! AXValue, .cfRange, &range),
+              (0...text.utf16.count).contains(range.location) else { return nil }
+        return (text as NSString).substring(to: range.location)
+    }
+
+    func chromeAddressField() -> AXUIElement? {
+        guard let f = focused(), role(f) == "AXTextField", !isSecure(f) else { return nil }
+        var pid: pid_t = 0
+        var description: CFTypeRef?
+        guard AXUIElementGetPid(f, &pid) == .success,
+              NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.google.Chrome",
+              AXUIElementCopyAttributeValue(f, kAXDescriptionAttribute as CFString, &description) == .success,
+              description as? String == "Address and search bar" else { return nil }
+        return f
+    }
+
     public func axInsert(_ text: String) -> String? {
         guard let f = focused(), !isSecure(f), Self.textRoles.contains(role(f)) else { return nil }
         var settable: DarwinBoolean = false
@@ -215,5 +487,6 @@ public final class SystemAX: AXActing {
         return nil
     }
 
-    public func focusedIsSecure() -> Bool { focused().map(isSecure) ?? false }
+    /// When the focused element can't be read, macOS's own secure-input state decides.
+    public func focusedIsSecure() -> Bool { focused().map(isSecure) ?? secureInput() }
 }

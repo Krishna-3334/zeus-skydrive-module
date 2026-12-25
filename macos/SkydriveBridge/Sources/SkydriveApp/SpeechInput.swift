@@ -45,7 +45,11 @@ final class AppleSpeechEngine: SpeechEngine, @unchecked Sendable {
             throw VoiceError("on-device recognition isn't available for \(recognizer.locale.identifier) on this Mac. You can allow Apple's speech servers in Settings › AI › Voice")
         }
         let input = audio.inputNode
-        input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { buf, _ in req.append(buf) }
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            throw VoiceError("no microphone input is available on this Mac")
+        }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buf, _ in req.append(buf) }
         tapped = true
         audio.prepare()
         try audio.start()

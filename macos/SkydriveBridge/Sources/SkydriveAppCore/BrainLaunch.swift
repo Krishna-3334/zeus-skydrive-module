@@ -13,6 +13,8 @@ extension BrainSupervisor: BrainLauncher {}
 public enum PlannerMode: String, CaseIterable, Sendable, Identifiable {
     /// No AI provider is connected yet. Instructions fail with planner_not_configured.
     case none
+    /// Simple commands on this Mac (fixed grammar + Accessibility labels). NOT AI; no key, nothing leaves the Mac. Default.
+    case local
     /// Scripted test planner. NOT AI. Lets the user try the full flow without a provider.
     case scripted
     /// Real AI through the provider chosen in Settings › AI (Gemini, Claude, OpenAI, ...). Sends instructions and
@@ -22,6 +24,7 @@ public enum PlannerMode: String, CaseIterable, Sendable, Identifiable {
     public var label: String {
         switch self {
         case .none: "None (no AI provider connected)"
+        case .local: "Simple commands on this Mac (no AI, no key)"
         case .scripted: "Scripted test planner (not AI)"
         case .ai: "AI provider (real AI, sends screenshots to the provider you choose)"
         }
@@ -72,10 +75,11 @@ public struct BrainLaunchSettings: Sendable {
                                        allowedRoot: repoRoot, lockFile: lockFile, port: port)
         switch planner {
         case .none: break
+        case .local: c.extraEnvironment["SKYDRIVE_BRAIN_PLANNER"] = "local"
         case .scripted: c.extraEnvironment["SKYDRIVE_BRAIN_PLANNER"] = "scripted"
         case .ai:
             guard let info = provider.info else { throw LaunchConfigError.providerNotConfigured("Choose an AI provider in Settings › AI.") }
-            let key = apiKey(provider.id)
+            let key = info.needsKey ? apiKey(provider.id) : nil
             if info.needsKey, key?.isEmpty ?? true { throw LaunchConfigError.missingAPIKey(info.label) }
             if provider.model.isEmpty { throw LaunchConfigError.providerNotConfigured("Choose a model for \(info.label) in Settings › AI.") }
             if info.customEndpoint, provider.baseURL.isEmpty { throw LaunchConfigError.providerNotConfigured("Enter the endpoint URL for \(info.label) in Settings › AI.") }

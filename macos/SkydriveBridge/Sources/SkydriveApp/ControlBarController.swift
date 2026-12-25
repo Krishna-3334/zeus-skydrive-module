@@ -9,28 +9,8 @@ final class BarState {
     var visible = false
     /// Incremented to ask the bar to focus its text field.
     var focusRequests = 0
-}
-
-/// A borderless, non-activating panel: it floats above normal windows and can take keyboard focus for the
-/// text field without activating the app or stealing the frontmost app's main window.
-final class ControlBarPanel: NSPanel {
-    init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: ControlBarController.width, height: 80),
-                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        isFloatingPanel = true
-        level = .floating
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false // the SwiftUI card draws its own shadow
-        isMovableByWindowBackground = true
-        hidesOnDeactivate = false
-        becomesKeyOnlyIfNeeded = true
-        animationBehavior = .utilityWindow
-        isReleasedWhenClosed = false
-    }
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
+    /// Text mode: the composer is shown under the status pill. Clicking the blossom toggles it.
+    var composerOpen = true
 }
 
 enum BarAnchor: String, CaseIterable, Identifiable {
@@ -41,19 +21,27 @@ enum BarAnchor: String, CaseIterable, Identifiable {
 
 @MainActor
 final class ControlBarController {
-    static let width: CGFloat = 640
-    private let panel = ControlBarPanel()
+    static let width: CGFloat = 440
+    private let panel = ControlBarPanel(width: ControlBarController.width)
+    private let stopSession: () -> Void
     private let state: BarState
     private var contentHeight: CGFloat = 80
     private var snapping = false
     private var observers: [NSObjectProtocol] = []
 
-    init(model: AppModel, state: BarState, voice: VoiceInput, openSettings: @escaping () -> Void) {
+    init(model: AppModel, state: BarState, voice: VoiceInput, stopSession: @escaping () -> Void, openSettings: @escaping () -> Void) {
         self.state = state
+        self.stopSession = stopSession
         let root = ControlBarView(model: model, state: state, voice: voice, openSettings: openSettings,
+                                  onStop: stopSession, onMinimize: { [weak self] in self?.hide() },
                                   onHeight: { [weak self] h in self?.setHeight(h) })
+        // Typed or spoken: whichever way a request was sent, or approved, the keyboard goes back first.
+        model.onYieldKeyboard = { [weak self] in self?.yieldFocus() }
+        model.barClearance.move = { [weak self] points in self?.moveAside(from: points) ?? false }
         let host = NSHostingView(rootView: root)
         host.sizingOptions = [] // the controller sizes the panel; SwiftUI reports its height
+        panel.title = "Zeus Composer"
+        panel.setAccessibilityLabel("Zeus Composer")
         panel.contentView = host
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -75,7 +63,12 @@ final class ControlBarController {
         state.visible = true
     }
 
-    func hide() { panel.orderOut(nil); state.visible = false }
+    func hide() {
+        stopSession()
+        yieldFocus()
+        panel.orderOut(nil)
+        state.visible = false
+    }
 
     func toggle() {
         if panel.isVisible { hide() } else { show(); focus() }
@@ -86,19 +79,48 @@ final class ControlBarController {
         state.focusRequests += 1
     }
 
+    /// Returns the keyboard to the app in front, so keys and typing reach that app.
+    func yieldFocus() { panel.releaseKeyboard() }
+
     /// Top edge of the visible frame (below the menu bar), at the chosen anchor.
     func reposition(on screen: NSScreen? = nil) {
         guard let screen = screen ?? panel.screen ?? NSScreen.main else { return }
-        let vf = screen.visibleFrame
-        let x: CGFloat
+        place(at: anchor, in: screen.visibleFrame)
+    }
+
+    private static func x(of anchor: BarAnchor, in vf: NSRect) -> CGFloat {
         switch anchor {
-        case .left: x = vf.minX + 8
-        case .center: x = vf.midX - Self.width / 2
-        case .right: x = vf.maxX - Self.width - 8
+        case .left: vf.minX + 8
+        case .center: vf.midX - width / 2
+        case .right: vf.maxX - width - 8
         }
+    }
+
+    private func place(at anchor: BarAnchor, in vf: NSRect) {
+        let x = Self.x(of: anchor, in: vf)
         snapping = true
         panel.setFrame(NSRect(x: x, y: vf.maxY - contentHeight, width: Self.width, height: contentHeight), display: true)
         snapping = false
+    }
+
+    /// Where the bar should go so it covers none of `points` (Cocoa coordinates). nil = it is clear already, or no place is.
+    /// Judges the whole column, because the bar grows downward. Prefers right: page content usually starts at the left.
+    static func clearAnchor(bar: NSRect, points: [NSPoint], in vf: NSRect) -> BarAnchor? {
+        let margin: CGFloat = 12
+        guard points.contains(where: { bar.insetBy(dx: -margin, dy: -margin).contains($0) }) else { return nil }
+        return [BarAnchor.right, .left, .center].first { a in
+            let left = x(of: a, in: vf)
+            return !points.contains { $0.x >= left - margin && $0.x <= left + width + margin }
+        }
+    }
+
+    /// Steps aside for one action. The user's chosen position is kept and used the next time the bar is shown.
+    private func moveAside(from points: [CGPoint]) -> Bool {
+        guard panel.isVisible, let screen = panel.screen, let primary = NSScreen.screens.first else { return false }
+        let cocoa = points.map { NSPoint(x: $0.x, y: primary.frame.maxY - $0.y) } // global points have a top-left origin
+        guard let free = Self.clearAnchor(bar: panel.frame, points: cocoa, in: screen.visibleFrame) else { return false }
+        place(at: free, in: screen.visibleFrame)
+        return true
     }
 
     /// Keeps the top edge fixed while the content grows or shrinks.

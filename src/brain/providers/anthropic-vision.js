@@ -23,7 +23,7 @@ export function anthropicVision({
   return {
     name: 'anthropic',
     model,
-    async decide({ system, prompt, image, mimeType = 'image/jpeg', signal }) {
+    async decide({ system, prompt, image, mimeType = 'image/jpeg', signal, onUsage }) {
       const body = {
         model, max_tokens: maxTokens, temperature: 0.2,
         system: `${system}\n\nReply with exactly one JSON object and nothing else.`,
@@ -33,6 +33,11 @@ export function anthropicVision({
         ] }],
       };
       const json = await withRetries(() => fetchJson({ label: LABEL, fetchImpl, url: `${base}/messages`, headers, body, signal, timeoutMs, maxDelayMs, redact }), { signal, ...retry });
+      if (onUsage && json.usage) {
+        const pt = Number(json.usage.input_tokens || 0);
+        const ct = Number(json.usage.output_tokens || 0);
+        onUsage({ prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct });
+      }
       const text = (json.content || []).filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('');
       if (!text) { const e = new Error(`Claude returned no content (${json.stop_reason || 'unknown'})`); e.kind = 'empty'; throw e; }
       return parseJsonObject(LABEL, text);

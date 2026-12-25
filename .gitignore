@@ -8,3 +8,5 @@ data/
 macos/**/.build/
 .build/
 macos/SkydriveBridge/build/
+
+macos/SkydriveBridge/.signing-identity

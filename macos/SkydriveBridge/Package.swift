@@ -1,7 +1,7 @@
 // swift-tools-version: 6.0
 // Skydrive macOS app (SkydriveApp) and the Swift side of the Swift <-> Node brain protocol v1.
 // Input injection exists only in SkydriveExecutor and runs only after the Swift safety gate / user confirmation.
-// No permission is requested at startup.
+// The app asks for the macOS permissions it uses when it opens (PermissionSetup.swift).
 import PackageDescription
 
 let package = Package(
@@ -31,6 +31,6 @@ let package = Package(
         // Real-Mac validation tool (development only): real capture, real brain, executor on its own test window.
         .executableTarget(name: "skydrive-probe", dependencies: ["SkydriveAppCore", "SkydriveCapture", "SkydriveExecutor", "SkydriveBrainClient"]),
         .testTarget(name: "SkydriveBridgeTests", dependencies: ["SkydriveProtocol", "SkydriveSafety", "SkydriveBrainClient", "SkydriveAccessibility", "SkydriveAppCore",
-                                                                     "SkydriveCapture", "SkydriveExecutor"]),
+                                                                     "SkydriveCapture", "SkydriveExecutor", "SkydriveApp"]),
     ]
 )

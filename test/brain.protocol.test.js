@@ -341,3 +341,52 @@ test('secret file is created 0600 and refused when group/world readable', () => 
   chmodSync(f, 0o644); assert.throws(() => loadOrCreateSecret(f), /0600/);
   rmSync(d, { recursive: true, force: true });
 });
+
+test('halt clears latestFrame/latestElements, outbound multi-byte text is UTF-8 truncated, and invalid propose reports invalid_action', async () => {
+  let caughtCode;
+  const b = await brain({
+    planner: async (ctx) => {
+      try {
+        await ctx.propose('key_press', { keys: ['BADKEY'] });
+      } catch (e) {
+        caughtCode = e.code;
+      }
+      return { summary: '漢'.repeat(900) };
+    },
+  });
+  const c = await authed(b);
+  const { session } = await activeSession(c);
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(64)]);
+  const header = { v: 1, type: 'frame', id: mid(), ts: Date.now(), session, data: { frame_id: mid(), seq: 1, captured_at: Date.now(), width: 1280, height: 800, format: 'jpeg', byte_length: jpeg.length } };
+  c.ws.send(encodeBinaryFrame(header, jpeg));
+  c.send('context.elements', { frame_id: header.data.frame_id, app_name: 'Safari', elements: [{ id: 1, role: 'AXButton', label: 'Search', x: 10, y: 10, w: 50, h: 20 }] }, session);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const id = mid();
+  c.send('instruction.text', { instruction_id: id, text: 'run' }, session);
+  const completed = await c.next('instruction.completed');
+  assert.equal(caughtCode, 'invalid_action');
+  assert.ok(Buffer.byteLength(completed.data.summary, 'utf8') <= 2000);
+
+  // Stopping clears retained frame & AX elements immediately
+  c.send('session.stop', {}, session);
+  await c.next('session.state');
+  const sess = b._debug.sessions.get(session);
+  assert.equal(sess.latestFrame, null);
+  assert.equal(sess.latestElements, null);
+  c.ws.close();
+});
+
+test('a replacement instruction withdraws a pending proposal before the new request starts', async () => {
+  const b = await brain({planner:async ctx=>{
+    if (ctx.instruction.text==='first') await ctx.propose('click',{x:1,y:2,target_label:'Send'});
+    return {summary:ctx.instruction.text};
+  }});
+  const c = await authed(b); const {session}=await activeSession(c);
+  c.send('instruction.text',{instruction_id:mid(),text:'first'},session);
+  const old = await c.next('action.propose');
+  c.send('instruction.text',{instruction_id:mid(),text:'replacement'},session);
+  assert.deepEqual((await c.next('action.cancelled')).data.action_ids,[old.data.action_id]);
+  assert.equal((await c.next('instruction.completed')).data.summary,'replacement');
+  c.ws.close();
+});

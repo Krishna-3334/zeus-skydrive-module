@@ -15,6 +15,7 @@ public struct AIProviderInfo: Identifiable, Equatable, Sendable {
     public let customEndpoint: Bool
 
     public static let all: [AIProviderInfo] = [
+        .init(id: "codex", label: "ChatGPT via Codex", implemented: true, needsKey: false, defaultBaseURL: "", defaultModel: "auto", local: false, customEndpoint: false),
         .init(id: "gemini", label: "Google Gemini", implemented: true, needsKey: true, defaultBaseURL: "https://generativelanguage.googleapis.com/v1beta", defaultModel: "gemini-3.8-flash", local: false, customEndpoint: false),
         .init(id: "anthropic", label: "Anthropic Claude", implemented: true, needsKey: true, defaultBaseURL: "https://api.anthropic.com/v1", defaultModel: "claude-sonnet-5-5", local: false, customEndpoint: false),
         .init(id: "openai", label: "OpenAI", implemented: true, needsKey: true, defaultBaseURL: "https://api.openai.com/v1", defaultModel: "gpt-6.2-astra", local: false, customEndpoint: false),
@@ -68,6 +69,9 @@ public struct AIProviderSettings: @unchecked Sendable { // UserDefaults is threa
     public func configLine(action: String? = nil, apiKey: String?) throws -> String {
         var cfg: [String: Any] = ["provider": id, "model": model]
         if let action { cfg["action"] = action }
+        if action == nil && id == "anthropic" && defaults.bool(forKey: "claudeCodexFallback") {
+            cfg["fallback"] = "codex"
+        }
         if let k = apiKey, !k.isEmpty { cfg["api_key"] = k }
         if !baseURL.isEmpty { cfg["base_url"] = baseURL }
         if assumeVision { cfg["assume_vision"] = true }
@@ -130,3 +134,65 @@ public enum ProviderTool {
         return ProviderCheck.parse(data)
     }
 }
+
+/// Catches a key pasted into the wrong provider before it is saved (and later sent to that provider).
+/// Only distinctive, documented prefixes are used; anything else is accepted and checked by Test connection.
+public enum ProviderKeyCheck {
+    static let prefixes: [(provider: String, prefix: String)] = [
+        ("anthropic", "sk-ant-"), ("openrouter", "sk-or-"), ("gemini", "AIza"), ("groq", "gsk_"), ("xai", "xai-"),
+    ]
+    /// nil = fine to save; otherwise a plain explanation.
+    public static func problem(provider: String, key raw: String) -> String? {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.isEmpty { return "Paste a key first." }
+        if key.contains(where: { $0.isWhitespace }) { return "The key contains spaces or line breaks. Copy it again from the provider's website." }
+        if key.count < 8 { return "That's too short to be an API key." }
+        // Custom endpoints (often proxies) may use any key. OpenAI keys ("sk-...") have no distinctive prefix, so only
+        // the specific prefixes above identify another provider.
+        if provider != "custom", let other = prefixes.first(where: { key.hasPrefix($0.prefix) && $0.provider != provider }) {
+            let label = AIProviderInfo.info(other.provider)?.label ?? other.provider
+            return "This looks like a \(label) key. Paste it under \(label) instead, so it's never sent to the wrong company."
+        }
+        return nil
+    }
+}
+
+/// Outcome of the last Test connection for a provider (no secrets: messages are already redacted by the brain tool).
+public struct ProviderTestRecord: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var at: Date
+    public var summary: String
+    public init(ok: Bool, at: Date, summary: String) { self.ok = ok; self.at = at; self.summary = summary }
+}
+
+extension AIProviderSettings {
+    public var lastTest: ProviderTestRecord? {
+        get { defaults.data(forKey: "aiLastTest.\(id)").flatMap { try? JSONDecoder().decode(ProviderTestRecord.self, from: $0) } }
+        nonmutating set {
+            if let v = newValue, let d = try? JSONEncoder().encode(v) { defaults.set(d, forKey: "aiLastTest.\(id)") }
+            else { defaults.removeObject(forKey: "aiLastTest.\(id)") }
+        }
+    }
+    /// What the Settings list shows. "Connected" only after a successful test with the current key.
+    public var connectionStatus: String {
+        if info?.needsKey == true && !hasKey { return "Not connected" }
+        switch lastTest?.ok {
+        case true?: return "Connected"
+        case false?: return "Test failed"
+        case nil: return info?.needsKey == true ? "Key saved, not tested" : "Not tested"
+        }
+    }
+    /// Saves the key (after the wrong-provider check) and clears the old test result.
+    public func saveKey(_ key: String) throws {
+        if let why = ProviderKeyCheck.problem(provider: id, key: key) { throw ProviderKeyError(message: why) }
+        try keyStore.save(key)
+        lastTest = nil
+    }
+    public func removeKey() -> Bool {
+        let ok = keyStore.delete()
+        lastTest = nil
+        return ok
+    }
+}
+
+public struct ProviderKeyError: Error, CustomStringConvertible { public let message: String; public var description: String { message } }

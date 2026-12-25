@@ -14,6 +14,11 @@ struct SkydriveApp: App {
             Image(systemName: MenuContent.symbol(for: delegate.model.phase))
         }
         .menuBarExtraStyle(.menu)
+        .commands {
+            CommandMenu("Session") {
+                SessionControls(actions: delegate)
+            }
+        }
     }
 }
 
@@ -27,36 +32,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settings: SettingsWindowController?
     private var keyMonitor: Any?
     private let overlay = OverlayController()
+    private lazy var permissions = PermissionSetupController(openSettings: { [weak self] in self?.showSettings() })
     private let takeover = TakeoverMonitor()
     private let speech = SpeechOutput()
-    private let voice = VoiceInput(engine: AppleSpeechEngine())
+    fileprivate let voice = VoiceInput(engine: AppleSpeechEngine())
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory) // menu-bar app: no Dock icon
         NSApp.applicationIconImage = AppIcon.image(size: 512)
 
         // Push-to-talk: the final transcript is sent like typed text. Nothing is recorded or kept.
-        voice.canSend = { [weak self] in self?.model.canType ?? false }
-        voice.onTranscript = { [weak self] text in _ = self?.model.send(text) }
-        let bar = ControlBarController(model: model, state: barState, voice: voice, openSettings: { [weak self] in self?.showSettings() })
+        voice.canSend = { [weak self] in
+            guard let self else { return false }
+            return self.model.canType && self.model.pendingConfirmation == nil
+        }
+        voice.beforeListening = { [weak self] in
+            self?.speech.stop()
+            let delay = UserDefaults.standard.double(forKey: Prefs.speechPause)
+            self?.voice.sendAfterSilence = (0.6...3).contains(delay) ? delay : 1.6
+        }
+        voice.allowsFollowUp = { [weak self] in
+            guard let self else { return false }
+            return UserDefaults.standard.bool(forKey: Prefs.handsFree)
+                && !UserDefaults.standard.bool(forKey: Prefs.speakReplies)
+                && self.barState.visible && self.barState.composerOpen
+                && self.model.pendingConfirmation == nil
+        }
+        model.onRequestEnded = { [weak self] success in
+            guard let self else { return }
+            self.voice.replyEnded(success: success && self.model.phase == .active)
+        }
+        voice.onTranscript = { [weak self] text in
+            guard let self else { return }
+            if UserDefaults.standard.bool(forKey: "voiceTestOnly") { self.voice.cancel(); return }
+            if ["stop listening", "stop listening.", "mute microphone", "mute microphone."].contains(text.lowercased()) {
+                self.voice.cancel()
+                return
+            }
+            if !self.model.send(text) { self.voice.cancel() }
+        }
+        let bar = ControlBarController(model: model, state: barState, voice: voice, stopSession: { [weak self] in self?.stopSession() }, openSettings: { [weak self] in self?.showSettings() })
         self.bar = bar
 
-        // Ctrl+Space shows or hides the control bar. Esc is only grabbed while a session exists (see facts below).
+        // Shift+Space shows or hides the control bar. Esc is only grabbed while a session exists (see facts below).
         hotKeys.onToggleBar = { [weak self] in self?.toggleBar() }
         hotKeys.onEscape = { [weak self] in self?.model.escapePressed(); self?.speech.stop(); self?.voice.cancel() }
+        hotKeys.onSpeak = { [weak self] in
+            guard let self else { return }
+            if !self.barState.visible { self.bar?.show() }
+            self.barState.composerOpen = true
+            guard self.model.canType, self.model.pendingConfirmation == nil else { return }
+            self.speech.stop()
+            self.voice.toggle()
+        }
+        hotKeys.registerSpeak()
         hotKeys.registerToggle()
+        applyDockPolicy()
+        overlay.onAnnotationCountChanged = { [weak self] count in self?.model.activeAnnotationCount = count }
         model.onFactsChange = { [weak self] facts in
             let armed = facts.local != .halted && (facts.hasSession || facts.local == .active || facts.local == .paused)
             self?.hotKeys.setEscapeArmed(armed)
             // Interruptions: pausing, stopping or losing the brain cancels listening (nothing is sent).
+            if self?.model.pendingConfirmation != nil { self?.voice.cancel() }
             switch facts.phase {
             case .ready, .active: break
-            default: if self?.voice.state.isBusy == true { self?.voice.cancel() }
+            default: self?.voice.cancel()
             }
         }
         // When the control bar or settings has keyboard focus, Esc reaches us directly.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if e.keyCode == 53 { self?.model.escapePressed(); self?.voice.cancel() }
+            if e.keyCode == 53 { self?.model.escapePressed(); self?.speech.stop(); self?.voice.cancel() }
             return e
         }
 
@@ -65,13 +110,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onReplyFinished = { [weak self] text in
             if UserDefaults.standard.bool(forKey: Prefs.speakReplies) { self?.speech.speak(text) }
         }
-        takeover.start { [weak self] in self?.model.userInputDetected() }
+        takeover.start { [weak self] reason in self?.model.userInputDetected(reason: reason) }
 
         if UserDefaults.standard.bool(forKey: Prefs.showBarAtLaunch) { bar.show() }
         if UserDefaults.standard.bool(forKey: Prefs.startBrainAtLaunch) { model.startBrain() }
+        permissions.showIfNeeded()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        voice.cancel()
         hotKeys.unregisterAll()
         takeover.stop()
         overlay.clear()
@@ -82,13 +129,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Actions used by the menu and settings
 
+    var composerTitle: String {
+        guard barState.visible else { return "Show Composer" }
+        return model.canStop || voice.state.isBusy ? "Stop Skydrive and Hide Composer" : "Hide Composer"
+    }
+
+    func stopSession() {
+        voice.cancel()
+        speech.stop()
+        if model.canStop { model.stop() }
+    }
+
+    func toggleVoice() {
+        if voice.state.isBusy { voice.cancel(); return }
+        guard model.canType else { return }
+        if !barState.visible { bar?.show() }
+        voice.toggle()
+    }
+
     func toggleBar() { bar?.toggle() }
     func showBar() { bar?.show() }
+    func showPermissions() { permissions.show() }
     func repositionBar() { bar?.reposition() }
+    func refreshOverlayAccent() { overlay.refreshAccent() }
+
+    func applyDockPolicy() {
+        let showDock = UserDefaults.standard.bool(forKey: Prefs.showDockIcon)
+        NSApp.setActivationPolicy(showDock ? .regular : .accessory)
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        let toggleItem = NSMenuItem(title: composerTitle, action: #selector(dockToggleBar), keyEquivalent: "")
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(dockOpenSettings), keyEquivalent: "")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+        return menu
+    }
+
+    @objc private func dockToggleBar() { toggleBar() }
+    @objc private func dockOpenSettings() { showSettings() }
 
     func showSettings() {
         if settings == nil { settings = SettingsWindowController(model: model, bar: barState, actions: self) }
         settings?.show()
+    }
+}
+
+private struct SessionControls: View {
+    let actions: AppDelegate
+
+    var body: some View {
+        Button(actions.composerTitle) { actions.toggleBar() }
+            .keyboardShortcut(.space, modifiers: .shift)
+        Button(actions.voice.state.isBusy ? "Stop Voice" : "Start Voice") { actions.toggleVoice() }
+            .disabled(!actions.model.canType && !actions.voice.state.isBusy)
+        Button("Stop Skydrive") { actions.stopSession() }
+            .disabled(!actions.model.canStop && !actions.voice.state.isBusy)
     }
 }
 
@@ -101,12 +200,12 @@ struct MenuContent: View {
     var body: some View {
         Text("Skydrive: \(model.phase.title)")
         if let d = model.phase.detail { Text(d) }
+        if model.isLocalPlanner { Text("Simple commands on this Mac (no AI)") }
         if model.isScriptedPlanner { Text("Scripted test planner (not AI)") }
         if model.isRealAI { Text("Real AI: \(model.brainInfo?.planner ?? "")") }
         if let c = model.captureStatus { Text(c) }
         Divider()
-        Button(bar.visible ? "Hide Control Bar" : "Show Control Bar") { actions.toggleBar() }
-            .keyboardShortcut(.space, modifiers: .control)
+        SessionControls(actions: actions)
         Divider()
         Button("Start Session") { model.startSession() }.disabled(!model.canStartSession)
         if model.phase == .paused {
@@ -114,10 +213,11 @@ struct MenuContent: View {
         } else {
             Button("Pause") { model.pause() }.disabled(!model.canPause)
         }
-        Button("Stop Session") { model.stop() }.disabled(!model.canStop)
         Button("Emergency Stop") { model.emergencyStop(reason: "Emergency stop from the menu bar") }
         Divider()
-        Button("Restart Brain") { model.startBrain() }
+        // A restart ends an open session, so the menu only offers it when nothing is open (Settings asks first instead).
+        Button("Restart Brain") { model.startBrain() }.disabled(model.restartInterruptsSession)
+        Button("Permissions…") { actions.showPermissions() }
         Button("Settings…") { actions.showSettings() }.keyboardShortcut(",")
         Divider()
         Button("Quit Skydrive") { NSApp.terminate(nil) }.keyboardShortcut("q")

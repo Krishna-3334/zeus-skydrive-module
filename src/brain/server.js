@@ -4,7 +4,7 @@ import { WebSocketServer } from 'ws';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   PROTOCOL_VERSION, SUPPORTED_VERSIONS, PATH, LIMITS, CLOSE, validateEnvelope, authMac,
-  classifyRisk, mergeRisk, parseBinaryFrame, ACTION_TYPES,
+  classifyRisk, mergeRisk, parseBinaryFrame, ACTION_TYPES, truncateUtf8,
 } from './protocol.js';
 
 const newId = () => randomUUID().replace(/-/g, '');
@@ -45,21 +45,27 @@ export function createBrainServer({
   const ready = new Promise((resolve, reject) => { wss.once('listening', resolve); wss.once('error', reject); });
 
   // ---- outbound ----
-  function send(conn, type, data, session) {
-    if (!conn || conn.ws.readyState !== 1) return false;
+  function sendChecked(conn, type, data, session) {
+    if (!conn || conn.ws.readyState !== 1) return { ok: false, reason: 'disconnected' };
     const msg = { v: PROTOCOL_VERSION, type, id: newId(), ts: now(), ...(session ? { session } : {}), data };
     const err = validateEnvelope(msg, 'b2c');
-    if (err) { log('bug_invalid_outbound', { type, err }); return false; } // never send malformed frames
+    if (err) { log('bug_invalid_outbound', { type, err }); return { ok: false, reason: 'invalid_outbound', err }; } // never send malformed frames
     conn.ws.send(JSON.stringify(msg));
-    return true;
+    return { ok: true };
   }
-  const sendErr = (conn, code, message, ref) => send(conn, 'error', { code, message: String(message).slice(0, 500), ...(ref ? { ref: String(ref).slice(0, 64) } : {}) });
+  const send = (conn, type, data, session) => sendChecked(conn, type, data, session).ok;
+  const sendErr = (conn, code, message, ref) => send(conn, 'error', { code: truncateUtf8(code, 64), message: truncateUtf8(message, 500), ...(ref ? { ref: truncateUtf8(ref, 64) } : {}) });
   const toOwner = (s, type, data) => send(conns.get(s.owner), type, data, s.id);
+
+  // Streaming planners follow frames and state as they happen. A failing observer must never block Stop.
+  function notify(s, what, value) { for (const o of [...s.observers]) { try { o[what]?.(value); } catch (e) { log('observer_error', { error: e.message }); } } }
 
   // ---- sessions ----
   function setState(s, state, reason) {
     s.state = state;
-    toOwner(s, 'session.state', { state, ...(reason ? { reason } : {}), expires_at: s.expiresAt });
+    if (state !== 'active' || !s.recent) s.recent = {};
+    notify(s, 'onState', state);
+    toOwner(s, 'session.state', { state, ...(reason ? { reason: truncateUtf8(reason, 200) } : {}), expires_at: s.expiresAt });
     if (state === 'active') { for (const w of s.waiters.splice(0)) w(); }
     log('session_state', { session: s.id, state, reason });
   }
@@ -70,20 +76,22 @@ export function createBrainServer({
       if (a.status !== 'pending') continue;
       a.status = 'cancelled'; clearTimeout(a.timer); a.reject(new ProtocolError('action_cancelled', reason)); ids.push(aid);
     }
-    if (ids.length) toOwner(s, 'action.cancelled', { action_ids: ids, reason });
+    if (ids.length) toOwner(s, 'action.cancelled', { action_ids: ids, reason: truncateUtf8(reason, 200) });
   }
 
   function abortInstruction(s, reason) {
     if (!s.instruction) return;
     const ins = s.instruction; s.instruction = null;
     ins.controller.abort(new ProtocolError('instruction_cancelled', reason));
-    toOwner(s, 'instruction.cancelled', { instruction_id: ins.id, reason });
+    toOwner(s, 'instruction.cancelled', { instruction_id: ins.id, reason: truncateUtf8(reason, 200) });
   }
 
   // Highest priority path. Synchronous: no await between receipt and effect.
   function halt(s, state, reason) {
     cancelActions(s, reason);
     abortInstruction(s, reason);
+    s.latestFrame = null;
+    s.latestElements = null;
     for (const w of s.waiters.splice(0)) w();
     setState(s, state, reason);
   }
@@ -106,7 +114,10 @@ export function createBrainServer({
   // ---- planner bridge ----
   function startInstruction(s, instructionId, text, source) {
     if (s.state !== 'active') throw new ProtocolError('session_not_active', `Session is ${s.state}; start or resume it first`);
-    if (s.instruction) abortInstruction(s, 'superseded by a new instruction');
+    if (s.instruction) {
+      cancelActions(s, 'superseded by a new instruction');
+      abortInstruction(s, 'superseded by a new instruction');
+    }
     const controller = new AbortController();
     const ins = { id: instructionId, controller };
     s.instruction = ins;
@@ -118,35 +129,62 @@ export function createBrainServer({
     });
 
     const ctx = {
-      session: { id: s.id }, instruction: { id: instructionId, text, source }, signal: controller.signal,
+      recent: s.recent, session: { id: s.id }, instruction: { id: instructionId, text, source }, signal: controller.signal,
+      /** Every frame and state change as it happens. Returns the function that ends it. */
+      observe: (o) => { s.observers.add(o); return () => s.observers.delete(o); },
+      /** Resolves once the session is active; rejects if this instruction ended meanwhile. */
+      whenActive: () => waitActive(),
       latestFrame: () => s.latestFrame,
+      latestElements: () => s.latestElements,
+      sessionConfig: () => s.config,
       status: (phase) => { if (live()) toOwner(s, 'ai.status', { instruction_id: instructionId, phase }); },
-      text: (delta) => { if (live()) toOwner(s, 'ai.text.delta', { instruction_id: instructionId, delta: String(delta).slice(0, 4000) }); },
-      async propose(type, params, { frameId, ttlMs, modelRisk } = {}) {
+      text: (delta) => { if (live()) toOwner(s, 'ai.text.delta', { instruction_id: instructionId, delta: truncateUtf8(delta, 4000) }); },
+      usage: ({ prompt_tokens = 0, completion_tokens = 0, total_tokens = 0, instant = false } = {}) => {
+        if (live()) toOwner(s, 'ai.usage', {
+          instruction_id: instructionId,
+          prompt_tokens: Math.max(0, Math.round(prompt_tokens)),
+          completion_tokens: Math.max(0, Math.round(completion_tokens)),
+          total_tokens: Math.max(0, Math.round(total_tokens || (prompt_tokens + completion_tokens))),
+          ...(instant ? { instant: true } : {}),
+        });
+      },
+      async propose(type, params, { frameId, ttlMs, modelRisk, signal } = {}) {
         await waitActive();
+        if (signal?.aborted) throw new ProtocolError('action_withdrawn', 'withdrawn by the planner');
         if (!ACTION_TYPES.includes(type)) throw new ProtocolError('invalid_action', `unknown action type ${type}`);
         const risk = mergeRisk(classifyRisk(type, params), modelRisk);
         const actionId = newId(); const created = now();
         const ttl = ttlMs ?? (risk.requires_confirmation ? confirmActionTtlMs : defaultActionTtlMs);
         const data = { action_id: actionId, instruction_id: instructionId, type, params, ...(frameId ? { frame_id: frameId } : {}), risk, created_at: created, expires_at: created + ttl };
+        const invalidErr = validateEnvelope({ v: PROTOCOL_VERSION, type: 'action.propose', id: newId(), ts: created, session: s.id, data }, 'b2c');
+        if (invalidErr) throw new ProtocolError('invalid_action', invalidErr);
         const p = new Promise((resolve, reject) => {
           const a = { status: 'pending', expiresAt: created + ttl, resolve, reject, confirmation: null };
           a.timer = setTimeout(() => { if (a.status === 'pending') { a.status = 'expired'; toOwner(s, 'action.cancelled', { action_ids: [actionId], reason: 'expired' }); reject(new ProtocolError('action_expired', 'no result before expiry')); } }, ttl + 1000);
           s.actions.set(actionId, a);
+          signal?.addEventListener('abort', () => {
+            if (a.status !== 'pending') return;
+            a.status = 'cancelled'; clearTimeout(a.timer);
+            toOwner(s, 'action.cancelled', { action_ids: [actionId], reason: 'withdrawn' });
+            reject(new ProtocolError('action_withdrawn', 'withdrawn by the planner'));
+          }, { once: true });
         });
-        if (!toOwner(s, 'action.propose', data)) {
-          const a = s.actions.get(actionId); a.status = 'cancelled'; clearTimeout(a.timer); a.reject(new ProtocolError('client_unavailable', 'no client'));
+        const sent = sendChecked(conns.get(s.owner), 'action.propose', data, s.id);
+        if (!sent.ok) {
+          const a = s.actions.get(actionId); a.status = 'cancelled'; clearTimeout(a.timer);
+          if (sent.reason === 'invalid_outbound') a.reject(new ProtocolError('invalid_action', sent.err));
+          else a.reject(new ProtocolError('client_unavailable', 'no client'));
         }
         return p;
       },
     };
 
     Promise.resolve().then(() => planner(ctx)).then(
-      (res) => { if (live()) { s.instruction = null; toOwner(s, 'instruction.completed', { instruction_id: instructionId, summary: String(res?.summary ?? 'Done').slice(0, 2000) }); } },
+      (res) => { if (live()) { s.instruction = null; toOwner(s, 'instruction.completed', { instruction_id: instructionId, summary: truncateUtf8(res?.summary ?? 'Done', 2000) }); } },
       (err) => {
         if (!live()) return; // already reported as cancelled
         s.instruction = null;
-        toOwner(s, 'instruction.failed', { instruction_id: instructionId, code: String(err?.code || 'planner_error').slice(0, 64), message: String(err?.message || err).slice(0, 500) });
+        toOwner(s, 'instruction.failed', { instruction_id: instructionId, code: truncateUtf8(err?.code || 'planner_error', 64), message: truncateUtf8(err?.message || err, 500) });
         log('instruction_failed', { session: s.id, code: err?.code });
       },
     );
@@ -157,7 +195,7 @@ export function createBrainServer({
     'heartbeat.ping': (conn, msg) => send(conn, 'heartbeat.pong', { ref: msg.id }),
     'heartbeat.pong': () => {},
     'session.create': (conn) => {
-      const s = { id: newId(), token: hex(32), owner: conn.id, state: 'idle', createdAt: now(), lastActivity: now(), expiresAt: now() + sessionTtlMs, actions: new Map(), waiters: [], instruction: null, latestFrame: null, graceTimer: null };
+      const s = { id: newId(), token: hex(32), owner: conn.id, state: 'idle', createdAt: now(), lastActivity: now(), expiresAt: now() + sessionTtlMs, actions: new Map(), waiters: [], observers: new Set(), instruction: null, latestFrame: null, latestElements: null, config: { custom_instructions: '', model_speed: 'default', instant_commands: true }, graceTimer: null };
       sessions.set(s.id, s); conn.sessions.add(s.id);
       send(conn, 'session.created', { session_token: s.token, expires_at: s.expiresAt }, s.id);
       log('session_created', { session: s.id, conn: conn.id });
@@ -175,12 +213,25 @@ export function createBrainServer({
       if (s.state === 'active') halt(s, 'paused', 'reattached'); else setState(s, s.state, 'reattached');
     },
     'session.start': (conn, msg) => { const s = getOwnedSession(conn, msg); if (s.state !== 'idle') throw new ProtocolError('invalid_state', `Cannot start from ${s.state}`); setState(s, 'active'); },
-    'session.pause': (conn, msg) => { const s = getOwnedSession(conn, msg); if (s.state === 'active') { cancelActions(s, 'paused'); setState(s, 'paused', msg.data.reason); } },
-    'user.takeover': (conn, msg) => { const s = getOwnedSession(conn, msg); if (s.state === 'active') { cancelActions(s, 'user took over'); setState(s, 'paused', 'user_takeover'); } },
+    'session.pause': (conn, msg) => { const s = getOwnedSession(conn, msg); if (s.state === 'active') { cancelActions(s, 'paused'); s.latestFrame = null; s.latestElements = null; setState(s, 'paused', msg.data.reason); } },
+    'user.takeover': (conn, msg) => { const s = getOwnedSession(conn, msg); if (s.state === 'active') { cancelActions(s, 'user took over'); s.latestFrame = null; s.latestElements = null; setState(s, 'paused', 'user_takeover'); } },
     'session.resume': (conn, msg) => { const s = getOwnedSession(conn, msg); if (s.state !== 'paused') throw new ProtocolError('invalid_state', `Cannot resume from ${s.state}`); setState(s, 'active', 'resumed'); },
     'session.stop': (conn, msg) => { const s = getOwnedSession(conn, msg); halt(s, 'stopped', 'stopped by user'); },
-    'safety.emergency_stop': (conn, msg) => { const s = getOwnedSession(conn, msg); halt(s, 'stopped', `emergency stop: ${msg.data.reason}`.slice(0, 200)); },
+    'safety.emergency_stop': (conn, msg) => { const s = getOwnedSession(conn, msg); halt(s, 'stopped', truncateUtf8(`emergency stop: ${msg.data.reason}`, 200)); },
     'session.status': (conn, msg) => { const s = getOwnedSession(conn, msg); toOwner(s, 'session.state', { state: s.state, expires_at: s.expiresAt }); },
+    'session.config': (conn, msg) => {
+      const s = getOwnedSession(conn, msg);
+      if (msg.data.custom_instructions !== undefined) s.config.custom_instructions = msg.data.custom_instructions;
+      if (msg.data.step_delay_ms !== undefined) s.config.step_delay_ms = msg.data.step_delay_ms;
+      if (msg.data.model_speed !== undefined) s.config.model_speed = msg.data.model_speed;
+      if (msg.data.instant_commands !== undefined) s.config.instant_commands = msg.data.instant_commands;
+    },
+    'context.elements': (conn, msg) => {
+      const s = getOwnedSession(conn, msg);
+      if (s.state !== 'active') return;
+      s.latestElements = { frameId: msg.data.frame_id, appName: msg.data.app_name || '', elements: msg.data.elements, receivedAt: now() };
+      notify(s, 'onElements', s.latestElements);
+    },
     'instruction.text': (conn, msg) => { const s = getOwnedSession(conn, msg); startInstruction(s, msg.data.instruction_id, msg.data.text, 'text'); },
     'instruction.voice': (conn, msg) => { const s = getOwnedSession(conn, msg); if (msg.data.final) startInstruction(s, msg.data.instruction_id, msg.data.transcript, 'voice'); },
     'instruction.cancel': (conn, msg) => {
@@ -213,9 +264,11 @@ export function createBrainServer({
     if (r.error) return invalid(conn, r.error);
     const s = sessions.get(r.header.session);
     if (!s || s.owner !== conn.id) return sendErr(conn, 'unknown_session', 'Frame for a session this connection does not own', r.header.id);
+    if (s.state !== 'active') return;
     // Privacy: only the newest frame is kept, in memory. Never written to disk or logged.
     s.latestFrame = { meta: r.header.data, image: r.image, receivedAt: now() };
     s.lastActivity = now();
+    if (s.state === 'active') notify(s, 'onFrame', s.latestFrame);
   }
 
   function invalid(conn, why, ref) {
@@ -280,8 +333,12 @@ export function createBrainServer({
       s.owner = null;
       if (s.state === 'active' || s.state === 'paused' || s.state === 'idle') {
         cancelActions(s, 'client disconnected'); abortInstruction(s, 'client disconnected');
-        if (s.state === 'active') s.state = 'paused';
+        s.latestFrame = null; s.latestElements = null;
+        if (s.state === 'active') { s.state = 'paused'; s.recent = {}; notify(s, 'onState', 'paused'); }
         s.graceTimer = setTimeout(() => { halt(s, 'expired', 'client did not reconnect'); sessions.delete(s.id); }, reconnectGraceMs);
+      } else {
+        s.latestFrame = null; s.latestElements = null;
+        sessions.delete(s.id);
       }
     }
     log('conn_closed', { conn: conn.id });

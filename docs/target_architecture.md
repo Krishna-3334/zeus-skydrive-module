@@ -29,7 +29,7 @@ Skydive needs a model that takes screenshots in and returns UI actions. Our prov
 │ Overlay window (transparent, click-through): agent cursor, on-screen text,       │
 │   annotations and drawings (each with hover X), restyle on request               │
 │ Native bridge: screen capture · input injection · user-input monitor ·           │
-│   global hotkey (Ctrl+Space) · Esc-Esc in 1 s · Cmd+D voice/typing               │
+│   global hotkey (Shift+Space) · Esc-Esc in 1 s · Cmd+D voice/typing               │
 │ Permission onboarding: Screen Recording, Accessibility, Microphone               │
 └───────────────▲──────────────────────────────────────────┬───────────────────────┘
                 │ SSE events (actions, text, annotations)  │ REST (requests, stop, continue, confirm)

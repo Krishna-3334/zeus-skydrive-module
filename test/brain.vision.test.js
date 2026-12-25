@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { visionPlanner, toProposal, SYSTEM_PROMPT } from '../src/brain/planners/vision.js';
+import { visionPlanner, toProposal, SYSTEM_PROMPT, waitForFrame } from '../src/brain/planners/vision.js';
 import { geminiVision } from '../src/brain/providers/gemini-vision.js';
 import { readStdinLines } from '../src/brain/run.js';
 
@@ -56,7 +56,7 @@ test('planner: observe, propose with frame id, verify on a newer frame, finish',
   assert.ok(Buffer.isBuffer(seen[1].image));
 });
 
-test('planner stops when execution is off (skipped) or after two declines', async () => {
+test('planner stops when execution is off (skipped) or after the first decline', async () => {
   const click = { action: { type: 'click', x: 1, y: 1 }, done: false };
   let provider = { decide: async () => click };
   let ctx = fakeCtx({ results: [{ status: 'skipped' }] });
@@ -64,7 +64,7 @@ test('planner stops when execution is off (skipped) or after two declines', asyn
   ctx = fakeCtx({ frames: [frame(1), frame(1e15), frame(1e16)], results: [{ status: 'denied' }, { status: 'denied' }] });
   provider = { decide: async () => click };
   assert.match((await visionPlanner(provider, { minStepMs: 0, settleMs: 0, frameTimeoutMs: 50, now: ctx.now })(ctx)).summary, /declined/);
-  assert.equal(ctx.proposals.length, 2);
+  assert.equal(ctx.proposals.length, 1);
 });
 
 test('planner without frames tells the user instead of guessing', async () => {
@@ -161,4 +161,108 @@ test('gemini does not retry when the user stops (caller abort)', async () => {
 test('gemini rejects JSON that is not an object', async () => {
   const g = geminiVision({ apiKey: KEY, fetchImpl: async () => ({ ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: '[1,2]' }] } }] }) }) });
   await assert.rejects(g.decide(step), (e) => e.kind === 'invalid_json');
+});
+
+test('answer-only requests cannot execute a model click', async () => {
+  const ctx = fakeCtx();
+  ctx.instruction.text = 'Answer only, what is visible?';
+  const provider = { decide: async () => ({ action: { type: 'click', x: 45, y: 50 }, last: true }) };
+  await visionPlanner(provider, { minStepMs: 0, now: ctx.now })(ctx);
+  assert.equal(ctx.proposals.length, 0);
+  assert.match(ctx.texts.join(''), /No action/);
+});
+
+for (const [text, action] of [
+  ['On search bar type, Claude', { type: 'type_text', text: 'Claude' }],
+  ['slide to desktop 2', { type: 'key_press', keys: ['ctrl', '2'] }],
+]) {
+  test('prevent repeated actions for ' + text, async () => {
+    const ctx = fakeCtx({ frames: [frame(1), frame(1e15, 'frame0002')] });
+    ctx.instruction.text = text;
+    const provider = { decide: async () => ({ action, done: false }) };
+    await visionPlanner(provider, { instantCommands: false, minStepMs: 0, settleMs: 0, now: ctx.now })(ctx);
+    assert.equal(ctx.proposals.length, 1);
+  });
+}
+
+test('frame events ignore stale images and release observers on success, timeout and stop', async () => {
+  const ctrl = new AbortController();
+  let listener;
+  const ctx = { signal: ctrl.signal, latestFrame: () => frame(1),
+    observe(o) { listener = o; return () => { listener = null; }; } };
+  const next = waitForFrame(ctx, 10);
+  listener.onFrame(frame(10));
+  listener.onFrame(frame(11));
+  assert.equal((await next).receivedAt, 11);
+  assert.equal(listener, null);
+  assert.equal(await waitForFrame(ctx, 10, { timeoutMs: 2 }), null);
+  assert.equal(listener, null);
+  const stopped = waitForFrame(ctx, 10);
+  ctrl.abort();
+  await assert.rejects(stopped, { name: 'AbortError' });
+  assert.equal(listener, null);
+});
+
+test('Codex checks login while awaiting the frame and never sends a frame on failed login', async () => {
+  const { codexVision } = await import('../src/brain/providers/codex.js');
+  const calls = [];
+  const provider = codexVision({ execute: async ([command]) => {
+    calls.push(command);
+    return 'Logged in using API key';
+  } });
+  const ctx = fakeCtx({ frames: [] });
+  let listener;
+  ctx.observe = o => { listener = o; return () => {}; };
+  const plan = visionPlanner(provider, { instantCommands: false })(ctx);
+  assert.deepEqual(calls, ['login']);
+  listener.onFrame(frame(10));
+  assert.match((await plan).summary, /provider error/);
+  assert.deepEqual(calls, ['login']);
+});
+
+test('done together with a click still needs execution and a fresh verification turn', async () => {
+  const ctx = fakeCtx({ frames: [frame(1),frame(1e15,'newframe')] });
+  const replies = [
+    { done:true, say:'Opened already', action:{ type:'click', x:50,y:50,target:'video' } },
+    { done:true, summary:'Player visible' },
+  ];
+  const result = await visionPlanner({decide:async()=>replies.shift()}, {now:ctx.now,settleMs:0,minStepMs:0})(ctx);
+  assert.equal(result.summary,'Player visible');
+  assert.equal(ctx.proposals.length,1);
+  assert.doesNotMatch(ctx.texts.join(''), /Opened already/);
+});
+
+test('failed actions cannot turn into successful summaries', async () => {
+  const ctx = fakeCtx({ results:[{status:'failed',detail:'Accessibility off'}] });
+  const result = await visionPlanner({decide:async()=>({done:true,summary:'Done',action:{type:'click',x:4,y:5}})})(ctx);
+  assert.match(result.summary,/stopped: Accessibility off/);
+  assert.equal(ctx.proposals.length,1);
+});
+
+test('a queued image captured before a click cannot verify its outcome', async () => {
+  const old = frame(16);
+  old.meta.captured_at = 9;
+  const ctx = fakeCtx({frames:[old]});
+  assert.equal(await waitForFrame(ctx,10,{timeoutMs:0}), null);
+});
+
+test('a repeated model paste is blocked before any duplicate content is entered', async () => {
+  const ctx = fakeCtx({frames:[frame(1),frame(1e15)]});
+  const result = await visionPlanner({decide:async()=>({action:{type:'type_text',text:'once'}})}, {now:ctx.now,settleMs:0,minStepMs:0})(ctx);
+  assert.equal(ctx.proposals.length,1);
+  assert.match(result.summary,/sent once/);
+});
+
+test('a change of front app discards the click planned for the previous app', async () => {
+  let appName = 'Safari', count = 0;
+  const ctx = fakeCtx({frames:[frame(1e15)]});
+  ctx.latestElements=()=>({appName,elements:[]});
+  const provider={decide:async()=>{
+    appName='Mail';
+    if (++count===1) return {action:{type:'click',x:50,y:50}};
+    return {done:true,summary:'Window changed'};
+  }};
+  await visionPlanner(provider,{instantCommands:false,settleMs:0,now:ctx.now})(ctx);
+  assert.equal(ctx.proposals.length,0);
+  assert.equal(count,2);
 });

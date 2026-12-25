@@ -81,12 +81,18 @@ public enum Auth {
 /// Binary screenshot frame: [u32 BE header length][header JSON][image bytes].
 public enum BinaryFrame {
     public static func encode(session: String, frameID: String, seq: Int, capturedAt: Int64, width: Int, height: Int,
-                              format: String = "jpeg", image: Data) throws -> Data {
-        let header = Envelope(type: "frame", session: session, data: [
+                              format: String = "jpeg", changedRect: [Int]? = nil, image: Data) throws -> Data {
+        var fields: [String: JSONValue] = [
             "frame_id": .string(frameID), "seq": .number(Double(seq)), "captured_at": .number(Double(capturedAt)),
             "width": .number(Double(width)), "height": .number(Double(height)), "format": .string(format),
             "byte_length": .number(Double(image.count)),
-        ])
+        ]
+        // Empty = nothing changed since the last frame (sent as a zero-size area). nil = not known (left out).
+        if let r = changedRect, r.isEmpty || r.count == 4 {
+            let v = r.isEmpty ? [0, 0, 0, 0] : r
+            fields["changed_rect"] = .object(["x": .number(Double(v[0])), "y": .number(Double(v[1])), "w": .number(Double(v[2])), "h": .number(Double(v[3]))])
+        }
+        let header = Envelope(type: "frame", session: session, data: fields)
         let h = try JSONEncoder().encode(header)
         var len = UInt32(h.count).bigEndian
         var out = Data(bytes: &len, count: 4); out.append(h); out.append(image)

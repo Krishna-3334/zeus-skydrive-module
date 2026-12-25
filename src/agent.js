@@ -82,8 +82,11 @@ export function createAgentService({ db, ws, provider, log = () => {} }) {
         return { key, content: args.content };
       }
       case 'forget': {
-        const q = `%${String(args.query || '').toLowerCase()}%`;
-        const rows = db.prepare('SELECT id, key FROM memories WHERE agent_id=? AND (lower(key) LIKE ? OR lower(content) LIKE ?)').all(agent.id, q, q);
+        const raw = String(args.query || '').trim().toLowerCase();
+        if (!raw) return { removed: [], error: 'query is required' };
+        const escaped = raw.replace(/[\\%_]/g, '\\$&');
+        const q = `%${escaped}%`;
+        const rows = db.prepare("SELECT id, key FROM memories WHERE agent_id=? AND (lower(key) LIKE ? ESCAPE '\\' OR lower(content) LIKE ? ESCAPE '\\')").all(agent.id, q, q);
         for (const r of rows) db.prepare('DELETE FROM memories WHERE id=?').run(r.id);
         return { removed: rows.map((r) => r.key) };
       }
@@ -109,10 +112,10 @@ export function createAgentService({ db, ws, provider, log = () => {} }) {
     const ctrl = new AbortController(); running.set(conversationId, ctrl);
     const plan = { items: null };
     const wrapped = (e) => { if (e.type === 'plan') plan.items = e.items; emit(e); };
-    const user = addMessage(conversationId, 'user', text, attachments.length ? { attachments } : null);
-    wrapped({ type: 'user', message: user });
     const steps = [];
     try {
+      const user = addMessage(conversationId, 'user', text, attachments.length ? { attachments } : null);
+      wrapped({ type: 'user', message: user });
       const system = context(agent);
       const messages = loadHistory(conversationId);
       let final = '';
@@ -152,7 +155,7 @@ export function createAgentService({ db, ws, provider, log = () => {} }) {
 
   function stop(conversationId) { const c = running.get(conversationId); if (c) c.abort(); return !!c; }
 
-  return { run, stop, addMessage, feed, isRunning: (id) => running.has(id) };
+  return { run, stop, addMessage, feed, isRunning: (id) => running.has(id), _execToolForTest: execTool };
 }
 
 const summarizeArgs = (a = {}) => Object.fromEntries(Object.entries(a).map(([k, v]) => [k, typeof v === 'string' && v.length > 120 ? v.slice(0, 120) + '…' : v]));

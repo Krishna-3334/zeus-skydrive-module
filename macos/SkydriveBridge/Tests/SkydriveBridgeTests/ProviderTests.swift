@@ -41,7 +41,21 @@ private func providerLine(_ s: BrainSupervisor) throws -> [String: Any] {
             #expect(n["base_url"] as? String == sw.defaultBaseURL, "\(sw.id) base_url")
             #expect(n["default_model"] as? String == sw.defaultModel, "\(sw.id) default_model")
         }
-        #expect(AIProviderInfo.all.filter(\.implemented).map(\.id) == ["gemini", "anthropic", "openai"])
+        #expect(AIProviderInfo.all.filter(\.implemented).map(\.id) == ["codex", "gemini", "anthropic", "openai"])
+    }
+
+    @Test func chatGPTNeedsNoKeyAndClaudeFallbackIsOptIn() throws {
+        let d = suite()
+        let launch = try launchSettings()
+        let chat = AIProviderSettings(id: "codex", defaults: d)
+        let config = try providerLine(launch.supervisor(planner: .ai, provider: chat, apiKey: { _ in "unused" }))
+        #expect(config["api_key"] == nil)
+        #expect(config["model"] as? String == "auto")
+        let claude = AIProviderSettings(id: "anthropic", defaults: d)
+        #expect(try !claude.configLine(apiKey: nil).contains("fallback"))
+        d.set(true, forKey: "claudeCodexFallback")
+        #expect(try claude.configLine(apiKey: nil).contains("codex"))
+        #expect(try !claude.configLine(action: "test", apiKey: nil).contains("fallback"))
     }
 
     @Test func aiPlannerPassesTheChosenProviderOnStdinOnly() throws {
@@ -151,5 +165,106 @@ private func providerLine(_ s: BrainSupervisor) throws -> [String: Any] {
         let err = model.transcript.first { $0.kind == .error }?.text ?? ""
         #expect(err.contains("can't read images"), "got: \(err)")
         #expect(!err.contains("sk-FAKE"))
+    }
+}
+
+// One-click key setup. The Keychain test uses a throwaway service name, so it never sees or touches the user's real
+// provider keys, and deletes what it made.
+@Suite(.serialized) struct OneClickKeySetup {
+    private func tempStore(_ provider: String = "openai") -> (ProviderKeyStore, String) {
+        let service = "com.zeus.skydrive.test-\(UUID().uuidString)"
+        return (ProviderKeyStore(provider: provider, service: service), service)
+    }
+
+    @Test func keychainSaveUpdateMaskDelete() throws {
+        let (store, _) = tempStore()
+        defer { store.delete() }
+        #expect(!store.exists && store.load() == nil && store.maskedHint == nil)
+        try store.save("  sk-test-FIRSTKEY-aaaa1111\n")          // pasted with stray whitespace
+        #expect(store.exists)
+        #expect(store.load() == "sk-test-FIRSTKEY-aaaa1111", "trimmed before saving")
+        #expect(store.maskedHint == "••••1111", "only the last 4 characters are shown")
+        try store.save("sk-test-SECONDKEY-bbbb2222")               // Update replaces in place
+        #expect(store.load() == "sk-test-SECONDKEY-bbbb2222" && store.maskedHint == "••••2222")
+        #expect(store.delete())
+        #expect(!store.exists && store.load() == nil)
+        #expect(store.delete(), "removing an already removed key is not an error")
+    }
+
+    @Test func keychainRejectsJunk() {
+        let (store, _) = tempStore()
+        defer { store.delete() }
+        #expect(throws: (any Error).self) { try store.save("short") }
+        #expect(throws: (any Error).self) { try store.save("has a space in it") }
+        #expect(!store.exists)
+    }
+
+    @Test func eachProviderHasItsOwnKeychainItem() throws {
+        let service = "com.zeus.skydrive.test-\(UUID().uuidString)"
+        let a = ProviderKeyStore(provider: "openai", service: service), b = ProviderKeyStore(provider: "groq", service: service)
+        defer { a.delete(); b.delete() }
+        try a.save("sk-test-OPENAIKEY-1234")
+        #expect(!b.exists, "saving one provider's key doesn't create another's")
+        try b.save("gsk_test-GROQKEY-5678")
+        b.delete()
+        #expect(a.load() == "sk-test-OPENAIKEY-1234", "removing one key leaves the others")
+    }
+
+    @Test func wrongProviderKeysAreCaughtBeforeSaving() {
+        #expect(ProviderKeyCheck.problem(provider: "openai", key: "sk-ant-api03-abcdefgh")?.contains("Anthropic Claude") == true)
+        #expect(ProviderKeyCheck.problem(provider: "anthropic", key: "AIzaSyAbcdefghijk")?.contains("Google Gemini") == true)
+        #expect(ProviderKeyCheck.problem(provider: "openai", key: "sk-or-v1-abcdefgh")?.contains("OpenRouter") == true)
+        #expect(ProviderKeyCheck.problem(provider: "anthropic", key: "sk-ant-api03-abcdefgh") == nil)
+        #expect(ProviderKeyCheck.problem(provider: "openrouter", key: "sk-or-v1-abcdefgh") == nil)
+        #expect(ProviderKeyCheck.problem(provider: "custom", key: "sk-ant-api03-abcdefgh") == nil, "custom proxies accept any key")
+        #expect(ProviderKeyCheck.problem(provider: "openai", key: "") != nil)
+        #expect(ProviderKeyCheck.problem(provider: "openai", key: "sk-abc def ghi") != nil)
+        #expect(ProviderKeyCheck.problem(provider: "openai", key: "sk-1") != nil)
+    }
+
+    @Test func statusFollowsSaveTestAndRemove() throws {
+        let d = suite()
+        let service = "com.zeus.skydrive.test-\(UUID().uuidString)"
+        let s = AIProviderSettings(id: "anthropic", defaults: d, keys: { ProviderKeyStore(provider: $0, service: service) })
+        defer { _ = s.removeKey() }
+        #expect(s.connectionStatus == "Not connected")
+        #expect(throws: ProviderKeyError.self) { try s.saveKey("AIzaSyWrongProviderKey") }
+        #expect(!s.hasKey, "a refused key is not stored")
+        try s.saveKey("sk-ant-test-KEY-0000")
+        #expect(s.connectionStatus == "Key saved, not tested")
+        s.lastTest = ProviderTestRecord(ok: true, at: Date(), summary: "key works")
+        #expect(s.connectionStatus == "Connected")
+        try s.saveKey("sk-ant-test-KEY-1111")
+        #expect(s.connectionStatus == "Key saved, not tested", "a new key must be tested again")
+        s.lastTest = ProviderTestRecord(ok: false, at: Date(), summary: "auth")
+        #expect(s.connectionStatus == "Test failed")
+        #expect(s.removeKey())
+        #expect(s.connectionStatus == "Not connected" && s.lastTest == nil && !s.hasKey)
+        #expect(d.dictionaryRepresentation().values.allSatisfy { !"\($0)".contains("KEY-1111") }, "the key never lands in UserDefaults")
+        let ollama = AIProviderSettings(id: "ollama", defaults: d)
+        #expect(ollama.connectionStatus == "Not tested", "Ollama needs no key")
+    }
+
+    @Test @MainActor func savedSettingsAskForABrainRestartInsteadOfRestarting() {
+        let m = AppModel(secretStore: InMemorySecretStore(), makeLauncher: { throw LaunchConfigError.nodeNotFound })
+        m.aiSettingsChanged()
+        #expect(!m.brainConfigStale, "nothing to restart before the brain has been started")
+        m.startBrain()
+        m.aiSettingsChanged()
+        #expect(m.brainConfigStale)
+        #expect(!m.restartInterruptsSession)
+        m.startBrain()
+        #expect(!m.brainConfigStale, "restarting applies the new settings")
+    }
+
+    @Test func launchNeedsNoEnvFileAndPutsNoKeyInTheEnvironment() throws {
+        let s = try launchSettings()
+        let sup = try s.supervisor(planner: .ai, provider: AIProviderSettings(id: "openai", defaults: suite()),
+                                   apiKey: { _ in "sk-test-NOT-IN-ENV-9999" })
+        #expect(!FileManager.default.fileExists(atPath: s.repoRoot.appendingPathComponent(".env").path), "the repo has no .env file")
+        let env = try sup.childEnvironment().map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+        #expect(!env.contains("NOT-IN-ENV"), "the key is not in the brain's environment")
+        #expect(!sup.config.extraEnvironment.values.joined().contains("NOT-IN-ENV"))
+        #expect(try providerLine(sup)["api_key"] as? String == "sk-test-NOT-IN-ENV-9999", "it goes only on the private stdin line")
     }
 }

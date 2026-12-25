@@ -19,7 +19,7 @@ public struct AXTargetInspector: TargetInspector {
         let system = AXUIElementCreateSystemWide()
         var el: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system, Float(x), Float(y), &el) == .success, let el else { return nil }
-        return Self.describe(el)
+        return Self.describe(Self.actionable(el))
     }
 
     public func focusedElement() -> InspectedElement? {
@@ -31,7 +31,30 @@ public struct AXTargetInspector: TargetInspector {
         return Self.describe(ref as! AXUIElement)
     }
 
+    /// A point usually hits the text or icon INSIDE a button. The executor presses the enclosing control (up to 4 levels,
+    /// see SystemAX.axClick), so the gate must judge that same control, not its unnamed child.
+    static func actionable(_ el: AXUIElement) -> AXUIElement {
+        var node = el
+        for _ in 0..<4 {
+            var pid: pid_t = 0
+            AXUIElementGetPid(node, &pid)
+            if pid == ProcessInfo.processInfo.processIdentifier { return el } // own window: refused by the gate anyway
+            var v: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &v) == .success, let r = v as? String,
+               actionableRoles.contains(r) { return node }
+            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &v) == .success,
+                  let p = v, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+            node = p as! AXUIElement
+        }
+        return el
+    }
+    static let actionableRoles: Set<String> = AXElementCollector.actionableRoles.subtracting(["AXCell"])
+
     static func describe(_ el: AXUIElement) -> InspectedElement? {
+        // Our own window: only the owner matters (the gate refuses it), and querying it off the main thread is unsafe.
+        var owner: pid_t = 0
+        AXUIElementGetPid(el, &owner)
+        if owner == ProcessInfo.processInfo.processIdentifier { return InspectedElement(role: "AXOwnWindow", pid: owner) }
         func str(_ attr: String) -> String? {
             var v: CFTypeRef?
             guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success else { return nil }

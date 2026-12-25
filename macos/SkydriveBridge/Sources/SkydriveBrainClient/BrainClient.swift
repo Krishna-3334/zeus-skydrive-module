@@ -55,8 +55,14 @@ public final class BrainClient: NSObject, URLSessionWebSocketDelegate, @unchecke
     public var policy: ReconnectPolicy
     public var autoReconnect = true
     /// Resolves the trusted Accessibility target for a proposal. nil (default) = targets unverified,
-    /// so pointer and typing actions always require confirmation.
+    /// so pointer and typing actions require confirmation in strict mode.
     public var targetResolver: (@Sendable (ActionProposal) -> InspectedElement?)?
+    public func setSafetyMode(_ mode: SafetyMode) {
+        q.async { [self] in gate.mode = mode }
+    }
+    public func setAXTrusted(_ trusted: Bool) {
+        q.async { [self] in gate.axTrusted = trusted }
+    }
 
     private let url: URL
     private let secret: String
@@ -242,21 +248,46 @@ public final class BrainClient: NSObject, URLSessionWebSocketDelegate, @unchecke
     /// Sends one screen frame as a binary WebSocket message (protocol v1 binary frame).
     /// `completion(true)` once the socket has sent it, `false` if it was not sent (no link, no session, error).
     /// The caller uses the completion for backpressure: at most one frame in flight.
-    public func sendFrame(jpeg: Data, frameID: String, seq: Int, capturedAtMs: Int64, width: Int, height: Int,
+    public func sendFrame(jpeg: Data, frameID: String, seq: Int, capturedAtMs: Int64, width: Int, height: Int, changedRect: [Int]? = nil,
                           completion: @escaping @Sendable (Bool) -> Void) {
         q.async { [self] in
             guard let t = task, linkUp, !reattaching, let s = sessionID,
                   let data = try? BinaryFrame.encode(session: s, frameID: frameID, seq: seq, capturedAt: capturedAtMs,
-                                                     width: width, height: height, image: jpeg) else { completion(false); return }
+                                                     width: width, height: height, changedRect: changedRect, image: jpeg) else { completion(false); return }
             t.send(.data(data)) { err in completion(err == nil) }
         }
     }
     public func requestStatus() { q.async { [self] in if let s = sessionID { send(Envelope(type: "session.status", session: s)) } } }
+    public func sendSessionConfig(customInstructions: String? = nil, modelSpeed: String? = nil, instantCommands: Bool? = nil, stepDelayMs: Int? = nil) {
+        q.async { [self] in
+            guard let s = sessionID else { return }
+            var d: [String: JSONValue] = [:]
+            if let customInstructions { d["custom_instructions"] = .string(customInstructions.protocolPrefix(2000)) }
+            if let stepDelayMs { d["step_delay_ms"] = .number(Double(stepDelayMs)) }
+            if let modelSpeed { d["model_speed"] = .string(modelSpeed) }
+            if let instantCommands { d["instant_commands"] = .bool(instantCommands) }
+            guard !d.isEmpty else { return }
+            send(Envelope(type: "session.config", session: s, data: d))
+        }
+    }
+    public func sendElements(frameID: String, appName: String, elements: [[String: JSONValue]]) {
+        q.async { [self] in
+            guard linkUp, !reattaching, let s = sessionID, !(elements.isEmpty && appName.isEmpty) else { return }
+            let capped = elements.prefix(60).map { element -> JSONValue in
+                var item = element
+                if let label = item["label"]?.string { item["label"] = .string(label.protocolPrefix(160)) }
+                return .object(item)
+            }
+            var d: [String: JSONValue] = ["frame_id": .string(frameID), "elements": .array(capped)]
+            if !appName.isEmpty { d["app_name"] = .string(appName.protocolPrefix(120)) }
+            send(Envelope(type: "context.elements", session: s, data: d))
+        }
+    }
     public func reportResult(actionID: String, status: String, detail: String? = nil) {
         q.async { [self] in
             guard let s = sessionID else { return }
             var d: [String: JSONValue] = ["action_id": .string(actionID), "status": .string(status)]
-            if let detail { d["detail"] = .string(String(detail.prefix(500))) }
+            if let detail { d["detail"] = .string(detail.protocolPrefix(500)) }
             send(Envelope(type: "action.result", session: s, data: d))
         }
     }
@@ -373,5 +404,17 @@ public final class BrainClient: NSObject, URLSessionWebSocketDelegate, @unchecke
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         guard webSocketTask === task else { return }
         lost(DisconnectKind.from(closeCode: closeCode.rawValue, reason: reason.map { String(decoding: $0, as: UTF8.self) } ?? ""), gen: generation)
+    }
+}
+
+// Protocol budgets are UTF-8 bytes. Never split a composed character.
+extension String {
+    func protocolPrefix(_ maxBytes: Int) -> String {
+        guard utf8.count > maxBytes else { return self }
+        var used = 0
+        return String(prefix { c in
+            used += c.utf8.count
+            return used <= maxBytes
+        })
     }
 }

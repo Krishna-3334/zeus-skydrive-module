@@ -2,10 +2,7 @@
 # Builds "Zeus Skydrive.app" (development build) from this Swift package.
 #   - release build of the SkydriveApp target
 #   - Info.plist: menu-bar app (LSUIElement), macOS 14+, and the paths of this checkout's brain and node
-#   - code signature: a STABLE identity when one is available, so the Keychain keeps recognising the app
-#     across rebuilds (an ad-hoc signature changes with every build, and macOS then asks for the login
-#     password before the app may read its own brain secret). Order: $SKYDRIVE_SIGN_IDENTITY, else the first
-#     "Apple Development" identity in your keychain, else ad-hoc (with a warning).
+#   - code signature: explicit environment override, pinned local identity, or ad hoc on an unconfigured checkout.
 # Output: macos/SkydriveBridge/build/Zeus Skydrive.app
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,11 +11,31 @@ REPO="$(cd ../.. && pwd)"
 NODE="$(command -v node || true)"
 [ -f "$REPO/src/brain/main.js" ] || { echo "brain code not found in $REPO" >&2; exit 1; }
 
+mkdir -p "$PKG/build"
+PIN="$PKG/.signing-identity"
+if [ -n "${SKYDRIVE_SIGN_IDENTITY:-}" ]; then
+  IDENTITY="$SKYDRIVE_SIGN_IDENTITY"
+elif [ -f "$PIN" ]; then
+  IDENTITY="$(cat "$PIN")"
+  if ! [[ "$IDENTITY" =~ ^[[:xdigit:]]{40}$ ]] || ! security find-identity -v -p codesigning | grep -F "$IDENTITY" >/dev/null; then
+    echo "Pinned signing identity unavailable. Restore it or explicitly choose SKYDRIVE_SIGN_IDENTITY." >&2
+    exit 1
+  fi
+else
+  IDENTITY=-
+fi
+swiftc scripts/ReadSpaces.swift -o "$PKG/build/read-spaces"
+swiftc scripts/FindSkip.swift -o "$PKG/build/find-skip"
 swift build -c release --product Skydrive
 BIN="$(swift build -c release --show-bin-path)/Skydrive"
 
-APP="$PKG/build/Zeus Skydrive.app"
-rm -rf "$APP"
+APP="${SKYDRIVE_APP_DIR:-$PKG/build}/Zeus Skydrive.app"
+if pgrep -f "$APP/Contents/MacOS/Skydrive" >/dev/null; then
+  echo "This copy of the app is running. Quit it first, then build again." >&2; exit 1
+fi
+DEST="$APP"
+STAGE="$(mktemp -d "$PKG/build/.stage.XXXXXX")"
+APP="$STAGE/Zeus Skydrive.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Skydrive"
 
@@ -47,19 +64,27 @@ PLIST
 # Paths may contain spaces: insert with plutil rather than templating XML.
 plutil -insert SkydriveRepoRoot -string "$REPO" "$PLIST"
 [ -n "$NODE" ] && plutil -insert SkydriveNodePath -string "$NODE" "$PLIST"
+# Ad-hoc builds and explicitly ephemeral builds use a fresh IPC secret.
+# Provider account credentials use their own store.
+if [ "$IDENTITY" = "-" ] || [ "${SKYDRIVE_SESSION_SECRET:-0}" = 1 ]; then
+  plutil -insert SkydriveSessionSecret -bool true "$PLIST"
+fi
 plutil -lint "$PLIST" >/dev/null
 
-# Identity chosen by SHA-1 hash so no certificate name (which contains an account email) is printed.
-IDENTITY="${SKYDRIVE_SIGN_IDENTITY:-}"
-if [ -z "$IDENTITY" ]; then
-  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development: /{print $2; exit}')"
+codesign --force --sign "$IDENTITY" --timestamp=none "$APP"
+codesign --verify --strict "$APP"
+if [ "$IDENTITY" = "-" ]; then
+  echo "signed ad-hoc (no certificate used). macOS treats every rebuild as a new app: Screen Recording and Accessibility" >&2
+  echo "may have to be allowed again. Saved AI provider keys can also trigger a Keychain question; the local planner cannot." >&2
 fi
-if [ -n "$IDENTITY" ]; then
-  codesign --force --sign "$IDENTITY" --timestamp=none "$APP"
-  echo "signed with a stable identity (${IDENTITY:0:8}...)"
+if [ -e "$DEST" ]; then mv "$DEST" "$STAGE/previous.app"; fi
+if ! mv "$APP" "$DEST"; then
+  if [ -e "$STAGE/previous.app" ]; then mv "$STAGE/previous.app" "$DEST"; fi
+  exit 1
+fi
+if [ -e "$STAGE/previous.app" ]; then
+  echo "Previous build retained at $STAGE/previous.app" >&2
 else
-  codesign --force --sign - --timestamp=none "$APP"
-  echo "WARNING: ad-hoc signature. macOS will ask for your login password after each rebuild before the app can" >&2
-  echo "         read its Keychain items. Set SKYDRIVE_SIGN_IDENTITY to a code-signing identity to avoid this." >&2
+  rmdir "$STAGE"
 fi
-echo "$APP"
+echo "$DEST"
