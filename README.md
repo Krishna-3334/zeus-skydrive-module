@@ -4,6 +4,12 @@ An independent project to recreate the documented behavior of **OpenAI Skydive**
 
 **Status: usable local prototype (2026-12-24).** A native macOS app takes typed or spoken requests, watches the screen while a session is active, moves the pointer, types, draws on the screen, asks before consequential actions, and can be stopped at any moment. What works, what is limited and what is missing: [docs/feature_status.md](docs/feature_status.md).
 
+<p align="center">
+  <a href="docs/demo/multitasking.mp4"><img src="docs/demo/multitasking.gif" width="400" alt="Zeus Skydrive switches to Desktop 2, searches Safari, returns to Desktop 1 and finishes a calculation in Calculator"></a>
+</p>
+
+<p align="center"><em>Two desktops, one command bar, using local commands. Waits are edited out and the desktop indicator was added in editing. <a href="docs/demo/multitasking.mp4">Watch the video</a>.</em></p>
+
 ## Run it
 
 Requires macOS 14+, Xcode or the Swift 6 toolchain, and Node 22.5+ (tested with Node 24.7 and Swift 6.4).
